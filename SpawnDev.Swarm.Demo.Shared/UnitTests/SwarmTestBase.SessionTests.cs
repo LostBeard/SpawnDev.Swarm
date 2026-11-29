@@ -96,7 +96,14 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             await pcB.SetLocalDescription(answer);
             await pcA.SetRemoteDescription(answer);
             var all = Task.WhenAll(ctlATask, bulkATask, bChannels[RtcSwarmControlChannel.Label].Task, bChannels[SwarmSession.BulkLabel].Task);
-            if (await Task.WhenAny(all, Task.Delay(20000)) != all) throw new Exception("data channels did not open within 20 s");
+            if (await Task.WhenAny(all, Task.Delay(20000)) != all)
+            {
+                // Say WHERE it stuck: once on GATEGAMER (2026-11-29, Lease_PartitionHeal desktop, 1 failure in 5 full gates; 0 in 80
+                // isolated and 4x-parallel runs) this timed out with no detail, so the cause could not be found.
+                static string Pc(string n, IRTCPeerConnection pc) => $"{n}: connection {pc.ConnectionState}, ice {pc.IceConnectionState}, gathering {pc.IceGatheringState}, signaling {pc.SignalingState}";
+                static string Done(Task t) => t.IsCompletedSuccessfully ? "open" : t.IsFaulted ? $"faulted ({t.Exception?.InnerException?.Message})" : "not open";
+                throw new Exception($"data channels did not open within 20 s ({Pc("A", pcA)}; {Pc("B", pcB)}; A ctl {Done(ctlATask)}, A bulk {Done(bulkATask)}, B ctl {Done(bChannels[RtcSwarmControlChannel.Label].Task)}, B bulk {Done(bChannels[SwarmSession.BulkLabel].Task)})");
+            }
             var (ctlA, bulkA) = (await ctlATask, await bulkATask);
             var (ctlB, bulkB) = (await bChannels[RtcSwarmControlChannel.Label].Task, await bChannels[SwarmSession.BulkLabel].Task);
 
