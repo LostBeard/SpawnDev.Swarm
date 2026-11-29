@@ -34,9 +34,19 @@ namespace SpawnDev.Swarm.Handshake
 
         private readonly IRTCPeerConnection _pc;
         private readonly IRTCDataChannel _dc;
-        private readonly Channel<byte[]> _inbox = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(MaxQueuedMessages) { FullMode = BoundedChannelFullMode.DropWrite });
+        // FullMode.Wait, NOT DropWrite: with DropWrite, TryWrite on a full queue silently drops the item and still returns
+        // true, so an overrunning peer would never be detected (caught by Session_Overrun_ClosesOnlyThatPeer, 2026-11-29).
+        private readonly Channel<byte[]> _inbox = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(MaxQueuedMessages) { FullMode = BoundedChannelFullMode.Wait });
+        private readonly object _gate = new();
+        private Action<byte[]>? _forward;
 
-        /// <summary>Wraps an open data channel on <paramref name="pc"/>.</summary>
+        /// <summary>The wrapped data channel.</summary>
+        public IRTCDataChannel DataChannel => _dc;
+
+        /// <summary>
+        /// Wraps an open data channel on <paramref name="pc"/>. Wrap a channel as soon as it opens: messages are buffered
+        /// from then on, so nothing the peer sends before this side is ready is lost.
+        /// </summary>
         public RtcSwarmControlChannel(IRTCPeerConnection pc, IRTCDataChannel dc)
         {
             _pc = pc;
@@ -47,14 +57,39 @@ namespace SpawnDev.Swarm.Handshake
 
         private void OnMessage(byte[] message)
         {
-            // A peer that overruns the bounded inbox is closed, not buffered without limit (PLAN-Swarm: flow control).
-            if (!_inbox.Writer.TryWrite(message)) Close();
+            lock (_gate)
+            {
+                if (_forward != null) { _forward(message); return; }
+                // A peer that overruns the bounded inbox is closed, not buffered without limit (PLAN-Swarm: flow control).
+                if (!_inbox.Writer.TryWrite(message)) Close();
+            }
+        }
+
+        /// <summary>
+        /// Hands the channel to a session: everything still queued is passed to <paramref name="forward"/> in order, then every
+        /// later message goes straight to it. Done under one lock, so no message is lost or reordered at the switch. A peer
+        /// may finish its handshake first and send at once, while this side is still verifying its proof; those messages
+        /// wait here and are handed over.
+        /// </summary>
+        public void HandOff(Action<byte[]> forward)
+        {
+            lock (_gate)
+            {
+                while (_inbox.Reader.TryRead(out var m)) forward(m);
+                _forward = forward;
+            }
         }
 
         private void OnClosed() => _inbox.Writer.TryComplete(new InvalidOperationException("The control channel closed."));
 
-        /// <inheritdoc/>
-        public void Send(byte[] message) => _dc.Send(message);
+        /// <summary>Sends one message. A channel that is no longer open throws <see cref="InvalidOperationException"/> on every platform.</summary>
+        public void Send(byte[] message)
+        {
+            if (_dc.ReadyState != "open") throw new InvalidOperationException($"The data channel is {_dc.ReadyState}.");
+            // The browser throws InvalidStateError (a JSException) if the channel closes between the check and the send.
+            try { _dc.Send(message); }
+            catch (Exception ex) when (ex is not InvalidOperationException) { throw new InvalidOperationException($"Send failed: {ex.Message}", ex); }
+        }
 
         /// <inheritdoc/>
         public ValueTask<byte[]> ReceiveAsync(CancellationToken cancellationToken) => _inbox.Reader.ReadAsync(cancellationToken);
