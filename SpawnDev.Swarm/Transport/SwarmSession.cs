@@ -39,6 +39,14 @@ namespace SpawnDev.Swarm.Transport
         Revoked,
         /// <summary>The peer overran a bounded inbound queue, or a reassembled message exceeded the size limit.</summary>
         Overrun,
+        /// <summary>
+        /// The peer connection reached <c>failed</c> or <c>closed</c>. A peer that vanishes (closed tab, crashed process,
+        /// network gone) is detected this way even when its data channels never report a close: SIPSorcery's data-channel close is
+        /// local only (Data, 2026-11-29).
+        /// </summary>
+        ConnectionLost,
+        /// <summary>A registered handler threw. The session closes rather than silently stopping that channel's dispatch; see <see cref="SwarmSession.CloseDetail"/>.</summary>
+        HandlerFailed,
     }
 
     /// <summary>
@@ -99,7 +107,16 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>Completes with the reason when the session closes.</summary>
         public Task<SwarmCloseReason> Closed => _closed.Task;
 
+        /// <summary>Detail for the close, when there is any (for <see cref="SwarmCloseReason.HandlerFailed"/>, the exception).</summary>
+        public string? CloseDetail { get; private set; }
+
+        private readonly IRTCPeerConnection _pc;
         private readonly Handshake.RtcSwarmControlChannel _controlWrapper;
+
+        private void OnConnectionState(string state)
+        {
+            if (state is "failed" or "closed") Close(SwarmCloseReason.ConnectionLost);
+        }
         private readonly Handshake.RtcSwarmControlChannel _bulkWrapper;
 
         /// <summary>
@@ -117,6 +134,8 @@ namespace SpawnDev.Swarm.Transport
             for (int i = 0; i < 2; i++) _inboxes[i] = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(MaxQueuedMessages) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
             _channels[0].OnClose += () => Close(SwarmCloseReason.ChannelClosed);
             _channels[1].OnClose += () => Close(SwarmCloseReason.ChannelClosed);
+            _pc = control.PeerConnection;
+            _pc.OnConnectionStateChange += OnConnectionState;
         }
 
         /// <summary>
@@ -141,6 +160,8 @@ namespace SpawnDev.Swarm.Transport
             _controlWrapper.HandOff(m => Enqueue(SwarmChannelKind.Control, m));
             _bulkWrapper.HandOff(m => Enqueue(SwarmChannelKind.Bulk, m));
             _pump = Task.WhenAll(Task.Run(() => PumpAsync(SwarmChannelKind.Control)), Task.Run(() => PumpAsync(SwarmChannelKind.Bulk)));
+            // The connection may already have failed before Start.
+            OnConnectionState(_pc.ConnectionState);
         }
 
         /// <summary>Re-checks the peer against the current verified registry; closes the session if it was revoked or removed.</summary>
@@ -277,7 +298,14 @@ namespace SpawnDev.Swarm.Transport
             var reg = _verifier.Current;
             if (reg == null || !reg.HasRole(PeerDevicePublicKey, SwarmRole.Worker)) { Close(SwarmCloseReason.Revoked); return false; }
             if (!reg.HasRole(PeerDevicePublicKey, h.MinRole)) { Close(SwarmCloseReason.Unauthorized); return false; }
-            await h.Handler(message);
+            try { await h.Handler(message); }
+            catch (Exception ex)
+            {
+                // Never a silent stop: an exception that ended this loop would leave the session open but deaf (Data, 2026-11-29).
+                CloseDetail = $"handler for type {message.Type} threw {ex.GetType().Name}: {ex.Message}";
+                Close(SwarmCloseReason.HandlerFailed);
+                return false;
+            }
             return true;
         }
 
@@ -287,6 +315,7 @@ namespace SpawnDev.Swarm.Transport
         private void Close(SwarmCloseReason reason)
         {
             if (!_closed.TrySetResult(reason)) return;
+            _pc.OnConnectionStateChange -= OnConnectionState;
             foreach (var inbox in _inboxes) inbox.Writer.TryComplete();
             foreach (var ch in _channels) { try { ch.Close(); } catch { } }
         }

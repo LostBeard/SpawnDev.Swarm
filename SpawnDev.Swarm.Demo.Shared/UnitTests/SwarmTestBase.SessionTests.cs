@@ -150,6 +150,38 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             bulkStuck.TrySetResult();
         }
 
+        /// <summary>
+        /// The peer vanishes (its peer connection is closed outright, as when a tab or process dies): this side's session closes
+        /// within the timeout, and sending on it fails. On desktop SIPSorcery's data-channel close is local only, so this relies
+        /// on the session watching the peer connection's state (Data, 2026-11-29).
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Session_PeerVanishes_ClosesSession()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.B.Register(100, SwarmRole.Worker, _ => Task.CompletedTask);
+            p.A.Start(); p.B.Start();
+            try { p.PcA.Close(); } catch { }
+            var reason = await Within(p.B.Closed, 45000, "B to notice A vanished");
+            Expect(reason is SwarmCloseReason.ConnectionLost or SwarmCloseReason.ChannelClosed, $"expected ConnectionLost or ChannelClosed, got {reason}");
+            var threw = false;
+            try { await p.B.SendAsync(100, new byte[] { 1 }); } catch (InvalidOperationException) { threw = true; }
+            Expect(threw, "sending on a closed session did not fail");
+        }
+
+        /// <summary>A handler that throws closes the session with HandlerFailed and the exception in CloseDetail, instead of silently stopping dispatch.</summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_HandlerThrows_ClosesSession()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.B.Register(100, SwarmRole.Worker, _ => throw new FormatException("bad input from test"));
+            p.A.Start(); p.B.Start();
+            await p.A.SendAsync(100, new byte[] { 1 });
+            var reason = await Within(p.B.Closed, 10000, "B to close");
+            Expect(reason == SwarmCloseReason.HandlerFailed, $"expected HandlerFailed, got {reason}");
+            Expect(p.B.CloseDetail?.Contains("bad input from test") == true, $"CloseDetail does not carry the exception: {p.B.CloseDetail}");
+        }
+
         /// <summary>Messages sent before the receiving side starts its session are delivered, in order, once it starts.</summary>
         [TestMethod(Timeout = 60_000)]
         public async Task Session_EarlyMessages_DeliveredInOrder()

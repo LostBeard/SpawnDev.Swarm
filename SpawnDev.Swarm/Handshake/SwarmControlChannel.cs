@@ -40,6 +40,9 @@ namespace SpawnDev.Swarm.Handshake
         private readonly object _gate = new();
         private Action<byte[]>? _forward;
 
+        /// <summary>The peer connection this channel belongs to.</summary>
+        public IRTCPeerConnection PeerConnection => _pc;
+
         /// <summary>The wrapped data channel.</summary>
         public IRTCDataChannel DataChannel => _dc;
 
