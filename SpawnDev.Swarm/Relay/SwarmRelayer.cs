@@ -54,6 +54,8 @@ namespace SpawnDev.Swarm.Relay
         public double PerOriginBurst { get; init; } = 40;
         /// <summary>The least time between two registry offers to one neighbour.</summary>
         public TimeSpan RegistrySyncInterval { get; init; } = TimeSpan.FromSeconds(1);
+        /// <summary>How long an unanswered registry offer to a neighbour counts as in flight (one at a time per neighbour).</summary>
+        public TimeSpan RegistrySyncTimeout { get; init; } = TimeSpan.FromSeconds(5);
     }
 
     /// <summary>
@@ -135,7 +137,7 @@ namespace SpawnDev.Swarm.Relay
             session.RegisterService(SwarmServiceTypes.Relay, m => OnRelayAsync(session, m.Payload));
             session.RegisterService(SwarmServiceTypes.RegistrySync, m => OnRegistrySyncAsync(session, m.Payload));
             lock (_sessions) _sessions.Add(session);
-            _ = session.Closed.ContinueWith(_ => { lock (_sessions) { _sessions.Remove(session); _lastOffer.Remove(session); } }, TaskScheduler.Default);
+            _ = session.Closed.ContinueWith(_ => { lock (_sessions) { _sessions.Remove(session); _lastOffer.Remove(session); _offerInFlight.Remove(session); } }, TaskScheduler.Default);
         }
 
         /// <summary>Originates a relay from this device and sends it on every session. Returns its MsgId.</summary>
@@ -226,20 +228,39 @@ namespace SpawnDev.Swarm.Relay
                 else if (mine == null || mine.Seq < seq) await OfferRegistryAsync(from); // theirs is newer: let them push it
                 return;
             }
+            // The neighbour answered: our offer to it is no longer in flight.
+            lock (_sessions) _offerInFlight.Remove(from);
             // A pushed registry is verified by the same rules as any other; a stale or invalid one is simply not adopted.
             if (await _verifier.AcceptAsync(wire!) == RegistryDecision.Accepted) OnRegistryAdopted?.Invoke();
         }
 
+        // At most ONE offer in flight per neighbour, and at most one per RegistrySyncInterval (Data's review of e0c5443). An
+        // unauthorized relay is never recorded as seen, so every flooded copy re-runs authorization; without this bound each copy
+        // would fire its own sync at its forwarder (up to N per bad relay). An offer stays in flight until that neighbour pushes,
+        // or RegistrySyncTimeout passes (it may hold nothing newer and never push).
         private Task OfferRegistryAsync(SwarmSession to)
         {
             var now = _time.GetTimestamp();
             lock (_sessions)
             {
-                if (_lastOffer.TryGetValue(to, out var last) && _time.GetElapsedTime(last, now) < Options.RegistrySyncInterval) return Task.CompletedTask;
+                if (_lastOffer.TryGetValue(to, out var last))
+                {
+                    var since = _time.GetElapsedTime(last, now);
+                    if (since < Options.RegistrySyncInterval) return Task.CompletedTask;
+                    if (_offerInFlight.Contains(to) && since < Options.RegistrySyncTimeout) return Task.CompletedTask;
+                }
                 _lastOffer[to] = now;
+                _offerInFlight.Add(to);
             }
+            Interlocked.Increment(ref _registryOffersSent);
             return SendSyncAsync(to, new CanonicalWriter().U8(1).U64(_verifier.Current?.Seq ?? 0).ToArray());
         }
+
+        private readonly HashSet<SwarmSession> _offerInFlight = new();
+        private int _registryOffersSent;
+
+        // Test hook: how many registry offers this relayer has sent.
+        internal int RegistryOffersSent => Volatile.Read(ref _registryOffersSent);
 
         private static async Task SendSyncAsync(SwarmSession to, byte[] payload)
         {

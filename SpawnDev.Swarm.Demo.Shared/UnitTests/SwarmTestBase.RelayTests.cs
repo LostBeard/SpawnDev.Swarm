@@ -111,6 +111,32 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             await WaitForAsync(() => logB.Deliveries == 1, 10000, "B to deliver X's next relay after the sync");
         }
 
+        /// <summary>
+        /// Data's review of e0c5443. An unauthorized relay is never recorded as seen, so every flooded copy re-runs authorization.
+        /// K = 20 copies of one unknown-origin relay reach B from A back to back: B drops each, but sends A exactly ONE registry
+        /// offer (one in flight per neighbour, plus a cooldown), not one per copy.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Relay_UnknownOriginCopies_OneSyncPerNeighbour()
+        {
+            using var h = await NewTestHiveAsync(("A", SwarmRole.Worker, 1), ("B", SwarmRole.Worker, 1));
+            var logB = AddRelayer(h["B"]); AddRelayer(h["A"]);
+            await LinkAsync(h["A"], h["B"]);
+            var xKey = await SwarmKey.GenerateAsync(Crypto);
+            var reg2 = await RegistryAsync(h.Swarm, 2, h.Registry.Members.Append(new SwarmMember(xKey.PublicKey, SwarmRole.Worker, 1, "X", 1)).ToArray());
+            Expect(await h["A"].Verifier.AcceptAsync(reg2.ToWire()) == RegistryDecision.Accepted, "A did not accept seq 2");
+            var env = await SwarmRelayEnvelope.CreateSignedAsync(xKey, h.Swarm.HiveId, RandomNumberGenerator.GetBytes(16), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), RelayTestType, new byte[] { 1 });
+            var wire = env.ToWire();
+            const int copies = 20;
+            for (int i = 0; i < copies; i++) await h["A"].Sessions[0].SendServiceAsync(SwarmServiceTypes.Relay, wire, SwarmChannelKind.Control);
+            // Wait until B has accounted for every copy: unknown-origin drops, then (after the sync) a delivery and duplicates.
+            await WaitForAsync(() => logB.Count(RelayDecision.OriginUnknown) + logB.Deliveries + logB.Count(RelayDecision.Duplicate) == copies, 15000, "B to account for every copy");
+            Expect(logB.Count(RelayDecision.OriginUnknown) >= 2, $"only {logB.Count(RelayDecision.OriginUnknown)} copies hit an unknown origin, so the bound was not exercised");
+            Expect(h["B"].Relayer!.RegistryOffersSent == 1, $"B sent {h["B"].Relayer!.RegistryOffersSent} registry offers to its one neighbour for {logB.Count(RelayDecision.OriginUnknown)} unknown-origin copies; expected 1");
+            Expect(h["B"].Sessions.All(s => !s.Closed.IsCompleted), "the copies closed B's session");
+            Expect(logB.Deliveries <= 1, $"one relay was delivered {logB.Deliveries} times");
+        }
+
         /// <summary>A relay issued outside the allowed clock skew S is dropped (not delivered, session kept).</summary>
         [TestMethod(Timeout = 120_000)]
         public async Task Relay_OutsideSkew_Dropped()
