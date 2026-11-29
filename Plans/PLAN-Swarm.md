@@ -165,7 +165,7 @@ Envelope { Type (u16), MsgId (16 random bytes), Seq (u64 per CHANNEL, strictly i
 - **Coordinator state** (the Hive planner's) is soft state, rebuilt from fresh adverts after every takeover. Nothing needs durable consensus.
 - **Built (Seven, 2026-11-29): `SwarmCoordinator` / `SwarmLease`.** Details the plan did not fix: the lease carries a `Renewal` counter that strictly increases within a term, so a replayed renewal cannot keep a dead coordinator alive; members claim in rank order after expiry (rank position k waits k x `ClaimStagger`, default L/2), so a top-ranked member that looks online but stopped renewing cannot stall the hive; a member that just started listens for one L before its first claim; a verified registry that revokes or demotes the coordinator ends its lease at once. Lease type 16; envelope types 16-255 are reserved for Swarm services, applications use 256 and up (`SwarmSession.FirstApplicationType`). v1 carries leases on direct links only (full mesh through the hive room); relaying waits for the seen-id window. Tests 10, 20, 21 plus revocation, owner override and forged leases, both lanes. Test 21 (skew) can only fail if an absolute time crosses the wire, so it guards against that design rather than having a red check.
 
-## Relaying (PROPOSAL, Seven 2026-11-29: needs Data's review before it is built)
+## Relaying (Seven 2026-11-29; reviewed by Data 2026-11-29, fixes a-c below folded in; not built yet)
 
 Needed when the mesh is not full (a member cannot reach every other one directly). Leases today travel on direct links only.
 
@@ -183,14 +183,27 @@ Relay { Origin (DevicePub), MsgId (16 random bytes), IssuedAt (i64 ms, origin's 
   field (registry Seq, lease Term/Renewal, role-request Nonce+Expiry) keeps a replay harmless after a restart empties the window.
 - **Forwarding:** flood to every other open session except the one it came from, while `Hops < MaxHops` (default 4), incrementing
   `Hops`. A member never forwards what it did not accept.
-- **Neighbour gate:** the session that delivers a relay must itself be an authenticated member (it is: every session is); a relay
-  whose signature or origin fails closes THAT session, as a direct forged lease does today.
+- **Neighbour gate (Data's review a):** the session that delivers a relay is an authenticated member (every session is). A bad
+  SIGNATURE (or a malformed envelope) closes that session, as a direct forged lease does today. An origin that is not a member, or
+  lacks the role, in THIS member's registry only DROPS the relay: the forwarder may hold a different registry (newer, where the
+  origin is enrolled; or older, before it was revoked), and closing it would punish a correct neighbour. When the origin is unknown,
+  the member exchanges registry seqs with that neighbour (the handshake's RegistryRequest path) and adopts a newer verified one.
+- **Flood cost and cap (Data's review c):** every accepted relay goes to every other session, so one message costs O(N x links)
+  sends; a lease renewal costs that every L/3. Fine for a small trusted hive (the v1 target); stated so nobody mistakes it for a
+  large-swarm design. Each member caps relays per ORIGIN (token bucket, default a few per second above the lease rate) and drops the
+  excess before verifying signatures, so a buggy member cannot melt the mesh.
+- **Unsigned fields:** `Hops` and `AgeMs` are not signed. A buggy forwarder that resets `Hops` only adds duplicates (the seen window
+  still stops loops); one that understates `AgeMs` stretches a relayed lease by at most what it hid. Both are within the trust the
+  plan gives enrolled members (non-goal: Byzantine members).
 
 **Leases through relays: the open question.** A lease is timed from RECEIPT, so each hop would silently extend it, and `S` (minutes)
 is far too coarse to bound a lease of seconds. Proposal: the unsigned `AgeMs` accumulates each relaying member's holding time on ITS
 monotonic clock (receipt to forward), and a receiver times a relayed lease as `DurationMs - AgeMs - Hops x HopMarginMs` from receipt.
-`AgeMs` is unsigned, so an enrolled member could lie about it; that is the same trust the plan already gives enrolled members
-(non-goal: Byzantine members). Alternative considered: no relaying of leases at all, and a member without a direct link to the
+**Flapping guard (Data's review b):** subtracting age and margins can make a relayed lease arrive nearly expired, or expire before
+the next renewal reaches the far end, so a member would see "no coordinator" and claim `Term + 1` while the coordinator is alive.
+Two rules: (1) the coordinator refuses a configuration where `MaxHops x HopMarginMs + MaxExpectedAgeMs >= L / 3` (the renewal
+period); (2) a member whose RELAYED lease runs out treats it as "renewal pending", not "coordinator lost", for one more renewal
+period before it may claim. Alternative considered: no relaying of leases at all, and a member without a direct link to the
 coordinator treats it as offline. Rejected for now because it splits the hive's view of who coordinates exactly when the mesh is
 partial, which is when relaying is needed.
 
@@ -198,7 +211,10 @@ partial, which is when relaying is needed.
 forwarding session; the same `(Origin, MsgId)` twice within `W` is delivered once; `IssuedAt` outside `S` is refused; `W < S` is
 refused by the constructor; a line of three (A - B - C, no A-C link) delivers A's message to C once; a loop (A-B-C-A) delivers once
 each and stops; a relayed lease's remaining time shrinks by the age and hop margin (C sees A's lease expire no later than A's direct
-neighbours do); a Worker origin's lease is refused even when a Coordinator forwards it.
+neighbours do); a Worker origin's lease is refused even when a Coordinator forwards it. From Data's review: A on registry seq N+1
+relays an origin enrolled at N+1 to B on seq N, and B drops it, syncs the registry and keeps the A-B session; a line A-B-C where B
+holds each message for (L/3 - margin) and C never claims Term + 1; a configuration breaking the L/3 bound is refused; an origin
+over its relay rate has the excess dropped and the session kept.
 
 ## Transport and flow control
 
