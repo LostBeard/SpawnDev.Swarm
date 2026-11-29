@@ -50,6 +50,13 @@ namespace SpawnDev.Swarm.Transport
         HandlerFailed,
         /// <summary>The peer closed its session and said so; <see cref="SwarmSession.CloseDetail"/> carries its reason.</summary>
         RemoteClosed,
+        /// <summary>
+        /// Nothing arrived from the peer (no heartbeat, no message, on either channel) for
+        /// <see cref="SwarmSession.HeartbeatInterval"/> x <see cref="SwarmSession.MissedBeatsBeforeClose"/>. Independent of ICE: a crashed
+        /// desktop peer otherwise looks connected for ~17.5 s (measured, PLAN-Swarm open item 3), which is how long a request to it
+        /// would hang before it could be re-sent elsewhere (Data, 2026-11-29).
+        /// </summary>
+        PeerUnresponsive,
     }
 
     /// <summary>
@@ -84,6 +91,21 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>The largest single data-channel message this session sends (well under Chrome's 256 KiB SCTP cap).</summary>
         public const int MaxFragmentBytes = 64 * 1024;
 
+        /// <summary>How often this side sends a heartbeat. Zero disables heartbeats and the silence check.</summary>
+        public TimeSpan HeartbeatInterval { get; init; } = TimeSpan.FromSeconds(1);
+
+        /// <summary>The session closes <see cref="SwarmCloseReason.PeerUnresponsive"/> after this many heartbeat intervals of silence.</summary>
+        public int MissedBeatsBeforeClose { get; init; } = 3;
+
+        /// <summary>The clock for heartbeats and the silence check (monotonic timestamps only).</summary>
+        public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+
+        // Test hook: stop sending heartbeats (a peer that is alive at the transport level but has gone silent).
+        internal bool SuppressHeartbeat { get; set; }
+
+        private long _lastHeard;
+        private Task? _heartbeat;
+
         /// <summary>The largest reassembled message accepted.</summary>
         public int MaxMessageBytes { get; init; } = 64 * 1024 * 1024;
 
@@ -109,6 +131,9 @@ namespace SpawnDev.Swarm.Transport
         // Goodbye: the sender closed its session; the body is its SwarmCloseReason (u16). Data channels cannot be relied on to
         // carry a close: desktop SIPSorcery has no SCTP stream reset, so closing a channel there is local only.
         private const ushort TypeClose = 3;
+        // Heartbeat: an envelope of type 4 with a zero MsgId, Seq 0 and an empty body, outside Seq and credit like a credit frame.
+        // Sent every HeartbeatInterval on swarm-ctl; ANY frame from the peer, on either channel, counts as a sign of life.
+        private const ushort TypePing = 4;
         // A peer granting more than this in total is malformed (it cannot have that many frames queued for us).
         private const long MaxCredit = 1 << 24;
 
@@ -214,7 +239,13 @@ namespace SpawnDev.Swarm.Transport
             foreach (var ch in _channels) ch.BufferedAmountLowThreshold = HighWaterBytes / 2;
             _controlWrapper.HandOff(m => Enqueue(SwarmChannelKind.Control, m));
             _bulkWrapper.HandOff(m => Enqueue(SwarmChannelKind.Bulk, m));
+            Volatile.Write(ref _lastHeard, TimeProvider.GetTimestamp());
             _pump = Task.WhenAll(Task.Run(() => PumpAsync(SwarmChannelKind.Control)), Task.Run(() => PumpAsync(SwarmChannelKind.Bulk)));
+            if (HeartbeatInterval > TimeSpan.Zero)
+            {
+                if (MissedBeatsBeforeClose < 2) throw new InvalidOperationException("MissedBeatsBeforeClose must be at least 2.");
+                _heartbeat = Task.Run(HeartbeatLoopAsync);
+            }
             // Open the rest of the window.
             if (ReceiveWindowFrames > InitialCreditFrames)
             {
@@ -336,8 +367,45 @@ namespace SpawnDev.Swarm.Transport
             SendCredit(channel, n);
         }
 
+        private async Task HeartbeatLoopAsync()
+        {
+            var silence = HeartbeatInterval * MissedBeatsBeforeClose;
+            while (!_closed.Task.IsCompleted)
+            {
+                await Task.WhenAny(Task.Delay(HeartbeatInterval, TimeProvider), _closed.Task);
+                if (_closed.Task.IsCompleted) return;
+                if (!SuppressHeartbeat)
+                {
+                    var ping = new CanonicalWriter().U16(TypePing).Bytes(new byte[16]).U64(0).Bytes(Array.Empty<byte>()).ToArray();
+                    lock (_wireLocks[0])
+                    {
+                        try { if (!_closed.Task.IsCompleted && _channels[0].ReadyState == "open") _channels[0].Send(ping); } catch { }
+                    }
+                }
+                if (TimeProvider.GetElapsedTime(Volatile.Read(ref _lastHeard)) > silence)
+                {
+                    CloseDetail = $"nothing from the peer for {silence.TotalMilliseconds:0} ms";
+                    Close(SwarmCloseReason.PeerUnresponsive);
+                    return;
+                }
+            }
+        }
+
         private void Enqueue(SwarmChannelKind channel, byte[] message)
         {
+            // Any frame at all is a sign of life (heavy bulk traffic or a slow handler never trips the silence check).
+            Volatile.Write(ref _lastHeard, TimeProvider.GetTimestamp());
+            if (message.Length >= 2 && BinaryPrimitives.ReadUInt16LittleEndian(message) == TypePing)
+            {
+                try
+                {
+                    var r = new CanonicalReader(message, maxLength: 64);
+                    r.U16(); var id = r.Bytes(); var seq = r.U64(); var body = r.Bytes(); r.End();
+                    if (id.Length != 16 || seq != 0 || body.Length != 0) throw new CanonicalFormatException("Bad heartbeat frame.");
+                }
+                catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); }
+                return;
+            }
             if (message.Length >= 2 && BinaryPrimitives.ReadUInt16LittleEndian(message) == TypeClose)
             {
                 ushort why;
@@ -461,7 +529,7 @@ namespace SpawnDev.Swarm.Transport
             if (!_closed.TrySetResult(reason)) return;
             _pc.OnConnectionStateChange -= OnConnectionState;
             // Tell the peer, unless it already knows or cannot hear: its own goodbye, a dead connection, or a closed channel.
-            if (reason is not (SwarmCloseReason.RemoteClosed or SwarmCloseReason.ConnectionLost or SwarmCloseReason.ChannelClosed))
+            if (reason is not (SwarmCloseReason.RemoteClosed or SwarmCloseReason.ConnectionLost or SwarmCloseReason.ChannelClosed or SwarmCloseReason.PeerUnresponsive))
             {
                 var bye = new CanonicalWriter().U16(TypeClose).Bytes(new byte[16]).U64(0).Bytes(new CanonicalWriter().U16((ushort)reason).ToArray()).ToArray();
                 lock (_wireLocks[0])

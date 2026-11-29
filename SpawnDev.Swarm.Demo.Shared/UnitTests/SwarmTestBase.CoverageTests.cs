@@ -143,6 +143,34 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// A peer that stays connected at the transport level but goes silent (no heartbeat, nothing else) is closed
+        /// PeerUnresponsive after about three missed beats (default 1 s x 3), not after ICE's ~17.5 s (Data, 2026-11-29: request
+        /// failover waits on this).
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_SilentPeer_ClosedUnresponsive()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.A.SuppressHeartbeat = true;
+            p.A.Start(); p.B.Start();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var reason = await Within(p.B.Closed, 15000, "B to give up on the silent peer");
+            Expect(reason == SwarmCloseReason.PeerUnresponsive, $"expected PeerUnresponsive, got {reason} ({p.B.CloseDetail})");
+            Expect(sw.Elapsed > TimeSpan.FromSeconds(2.5) && sw.Elapsed < TimeSpan.FromSeconds(6), $"closed after {sw.ElapsedMilliseconds} ms; expected about 3 to 4 s (1 s beats, 3 missed)");
+        }
+
+        /// <summary>An idle but healthy pair stays open well past the silence limit: the heartbeats alone keep it alive.</summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_IdlePair_HeartbeatsKeepOpen()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.A.Start(); p.B.Start();
+            await Task.Delay(TimeSpan.FromSeconds(6)); // twice the 3 s silence limit, with no application traffic
+            Expect(!p.A.Closed.IsCompleted && !p.B.Closed.IsCompleted,
+                $"an idle healthy pair closed: A {(p.A.Closed.IsCompleted ? p.A.Closed.Result : default)}, B {(p.B.Closed.IsCompleted ? p.B.Closed.Result : default)}");
+        }
+
+        /// <summary>
         /// Test 22. A device key is generated non-extractable (as <see cref="Identity.SwarmKey.GenerateAsync"/> does by default):
         /// exporting its private key must fail. Where the platform cannot enforce that, the test fails with the reason, so the
         /// gap is visible rather than skipped silently.

@@ -42,7 +42,9 @@ namespace SpawnDev.Swarm.Handshake
     public sealed record SwarmHello(ushort Version, byte[] HiveId, byte[] DevicePublicKey, byte[] Nonce, ulong RegistrySeq)
     {
         /// <summary>The handshake protocol version this build speaks.</summary>
-        public const ushort CurrentVersion = 1;
+        // 2: sessions send heartbeats (SwarmSession type 4). A 1 peer treats a heartbeat as a Seq violation, so 1 and 2 refuse
+        // each other here (VersionTooOld) rather than closing mid-session.
+        public const ushort CurrentVersion = 2;
 
         /// <summary>Canonical body bytes.</summary>
         public byte[] ToBytes() =>
