@@ -1,0 +1,113 @@
+using SpawnDev.Swarm.Canonical;
+using SpawnDev.SpawnJS.Cryptography;
+
+namespace SpawnDev.Swarm.Identity
+{
+    /// <summary>Signature algorithms a Swarm signature can carry. Only <see cref="Ed25519"/> exists today; WebAuthn comes later.</summary>
+    public enum SignatureAlgorithm : byte
+    {
+        /// <summary>Ed25519 (RFC 8032) over the canonical bytes.</summary>
+        Ed25519 = 1,
+    }
+
+    /// <summary>
+    /// An Ed25519 key used by a swarm: an owner key, which signs the registry, or a device key, which proves membership in
+    /// the handshake. A key is identified by its raw 32-byte public key (<see cref="PublicKey"/>); that is what the
+    /// registry stores and what the canonical bytes carry.
+    /// </summary>
+    public sealed class SwarmKey
+    {
+        /// <summary>The 12-byte DER prefix of an Ed25519 SubjectPublicKeyInfo; the raw 32-byte key follows it.</summary>
+        private static readonly byte[] SpkiPrefix = { 0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00 };
+
+        private readonly IPortableCrypto _crypto;
+        private readonly PortableEd25519Key _key;
+
+        /// <summary>The raw 32-byte Ed25519 public key.</summary>
+        public byte[] PublicKey { get; }
+
+        /// <summary>True when this instance holds the private key and can sign.</summary>
+        public bool CanSign { get; }
+
+        private SwarmKey(IPortableCrypto crypto, PortableEd25519Key key, byte[] publicKey, bool canSign)
+        {
+            _crypto = crypto;
+            _key = key;
+            PublicKey = publicKey;
+            CanSign = canSign;
+        }
+
+        /// <summary>Generates a new key pair. Pass <paramref name="extractable"/> false to keep the private key in the platform's key store where supported.</summary>
+        public static async Task<SwarmKey> GenerateAsync(IPortableCrypto crypto, bool extractable = false)
+        {
+            var key = await crypto.GenerateEd25519Key(extractable);
+            var spki = await crypto.ExportPublicKeySpki(key);
+            return new SwarmKey(crypto, key, RawFromSpki(spki), canSign: true);
+        }
+
+        /// <summary>Imports a public-only key from its raw 32-byte form, for verifying.</summary>
+        public static async Task<SwarmKey> FromPublicKeyAsync(IPortableCrypto crypto, byte[] rawPublicKey)
+        {
+            if (rawPublicKey is not { Length: 32 }) throw new ArgumentException("An Ed25519 public key is 32 bytes.", nameof(rawPublicKey));
+            var key = await crypto.ImportEd25519Key(SpkiFromRaw(rawPublicKey), extractable: true);
+            return new SwarmKey(crypto, key, (byte[])rawPublicKey.Clone(), canSign: false);
+        }
+
+        /// <summary>Signs canonical bytes.</summary>
+        public Task<byte[]> SignAsync(byte[] canonicalBytes)
+        {
+            if (!CanSign) throw new InvalidOperationException("This key is public-only and cannot sign.");
+            return _crypto.Sign(_key, canonicalBytes);
+        }
+
+        /// <summary>Verifies a signature over canonical bytes. A signature that is not 64 bytes is rejected without calling the platform.</summary>
+        public async Task<bool> VerifyAsync(byte[] canonicalBytes, byte[] signature)
+        {
+            if (signature is not { Length: 64 }) return false;
+            return await _crypto.Verify(_key, canonicalBytes, signature);
+        }
+
+        /// <summary>Verifies an Ed25519 signature by a raw public key, importing the key for this one check.</summary>
+        public static async Task<bool> VerifyAsync(IPortableCrypto crypto, byte[] rawPublicKey, byte[] canonicalBytes, byte[] signature)
+        {
+            if (rawPublicKey is not { Length: 32 } || signature is not { Length: 64 }) return false;
+            var key = await FromPublicKeyAsync(crypto, rawPublicKey);
+            return await key.VerifyAsync(canonicalBytes, signature);
+        }
+
+        /// <summary>
+        /// The hive id: SHA-256 of the canonical encoding of the domain tag <c>SpawnDev.Swarm/v1/hive</c> and the ROOT owner
+        /// public key. It never changes, even when the root key is rotated.
+        /// </summary>
+        public static Task<byte[]> HiveIdAsync(IPortableCrypto crypto, byte[] rootOwnerPublicKey)
+        {
+            var bytes = new CanonicalWriter().Tag(DomainTags.Hive).Bytes(rootOwnerPublicKey).ToArray();
+            return crypto.Digest("SHA-256", bytes);
+        }
+
+        private static byte[] RawFromSpki(byte[] spki)
+        {
+            if (spki.Length != 44 || !spki.AsSpan(0, 12).SequenceEqual(SpkiPrefix)) throw new InvalidOperationException("Unexpected Ed25519 SPKI encoding from the platform.");
+            return spki.AsSpan(12, 32).ToArray();
+        }
+
+        private static byte[] SpkiFromRaw(byte[] raw)
+        {
+            var spki = new byte[44];
+            SpkiPrefix.CopyTo(spki, 0);
+            raw.CopyTo(spki, 12);
+            return spki;
+        }
+    }
+
+    /// <summary>The domain-separation tags. Each signed structure has its own, so a signature over one can never be replayed as another.</summary>
+    public static class DomainTags
+    {
+        /// <summary>Hive id derivation.</summary>
+        public const string Hive = "SpawnDev.Swarm/v1/hive";
+        /// <summary>The owner-signed registry.</summary>
+        public const string Registry = "SpawnDev.Swarm/v1/registry";
+        /// <summary>A root rotation record.</summary>
+        public const string RootRotation = "SpawnDev.Swarm/v1/root-rotation";
+    }
+}

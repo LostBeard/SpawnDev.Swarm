@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/Solution Items/">
+    <File Path=".editorconfig" />
+  </Folder>
+  <Project Path="SpawnDev.Swarm/SpawnDev.Swarm.csproj" />
+  <Project Path="SpawnDev.Swarm.Demo.Shared/SpawnDev.Swarm.Demo.Shared.csproj" />
+  <Project Path="SpawnDev.Swarm.Demo/SpawnDev.Swarm.Demo.csproj" />
+  <Project Path="SpawnDev.Swarm.DemoConsole/SpawnDev.Swarm.DemoConsole.csproj" />
+  <Project Path="PlaywrightMultiTest/PlaywrightMultiTest.csproj" />
+</Solution>
