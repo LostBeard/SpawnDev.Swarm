@@ -1,0 +1,171 @@
+using System.Diagnostics;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using SpawnDev.SpawnJS.Cryptography;
+using SpawnDev.Swarm.Identity;
+using SpawnDev.Swarm.Registry;
+using SpawnDev.Swarm.Transport;
+
+namespace PlaywrightMultiTest
+{
+    /// <summary>
+    /// Bench.HiddenTabTimers (PMT_BENCH=1 only; PLAN-Swarm open item 3, Data 2026-11-29): does a BACKGROUND Chrome tab with a live
+    /// Swarm/RTC session keep its 1 s timers (the lease renewal and session heartbeat kind) firing? The tab (Swarm.Demo
+    /// /bench-hidden) sends a tick every second; this process is the desktop end of the session and records when ticks arrive,
+    /// and whether the session closes PeerUnresponsive because the tab's heartbeats starve.
+    /// <para>NOT Playwright: a Playwright-controlled page stayed document.visibilityState 'visible' behind another window, when
+    /// minimized, and with focus emulation turned off (three attempts, 2026-11-29; the visibility guard below refused each). The
+    /// bench launches installed Chrome itself, with a temp profile and a DevTools port and no automation flags, hides the tab the
+    /// way a user does (a new tab in front), and checks visibility over raw CDP before trusting any number.</para>
+    /// </summary>
+    internal static class HiddenTabBench
+    {
+        private const int DevToolsPort = 9333;
+
+        public static async Task RunAsync(TestableBlazorWasm blazor, TimeSpan visible, TimeSpan hidden, TimeSpan visibleAgain)
+        {
+            var server = blazor.Server!;
+            var baseUrl = server.Url.TrimEnd('/');
+            var trackerUrl = baseUrl.Replace("https://", "wss://") + "/announce";
+            var crypto = new DotNetCrypto();
+            var root = await SwarmKey.GenerateAsync(crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(crypto, root.PublicKey);
+            var desk = await SwarmKey.GenerateAsync(crypto);
+            var verifier = new RegistryVerifier(crypto, hiveId, root.PublicKey);
+
+            // The page enrolls itself: it posts its device key; the owner signs a registry with both members.
+            server.BenchEnroll = async pubHex =>
+            {
+                var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
+                    new[] { new SwarmMember(desk.PublicKey, SwarmRole.Coordinator, 10, "desktop", 1), new SwarmMember(Convert.FromHexString(pubHex), SwarmRole.Coordinator, 5, "tab", 1) },
+                    new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
+                if (await verifier.AcceptAsync(reg.ToWire()) != RegistryDecision.Accepted) throw new Exception("desktop registry");
+                return JsonSerializer.Serialize(new { Tracker = trackerUrl, Hive = Convert.ToHexString(hiveId), Root = Convert.ToHexString(root.PublicKey), Registry = Convert.ToBase64String(reg.ToWire()) });
+            };
+
+            var clock = Stopwatch.StartNew();
+            var arrivals = new List<(double At, uint Seq, string Phase)>();
+            string phase = "visible";
+            double? closedAt = null; string? closedReason = null;
+            var sessionUp = new TaskCompletionSource<SwarmSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pin = server.CertSha256;
+            await using var connector = new SwarmConnector(crypto, desk, verifier, trackerUrl)
+            {
+                ConfigureSocket = o => o.RemoteCertificateValidationCallback = (_, cert, _, errors) =>
+                    errors == System.Net.Security.SslPolicyErrors.None || string.Equals(cert?.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256), pin, StringComparison.OrdinalIgnoreCase),
+                OnSession = s =>
+                {
+                    s.Register(0x300, SwarmRole.Worker, m => { lock (arrivals) arrivals.Add((clock.Elapsed.TotalMilliseconds, BitConverter.ToUInt32(m.Payload, 0), phase)); return Task.CompletedTask; });
+                    s.Start();
+                    _ = s.Closed.ContinueWith(t => { closedAt = clock.Elapsed.TotalMilliseconds; closedReason = $"{t.Result} {s.CloseDetail}"; });
+                    sessionUp.TrySetResult(s);
+                    return Task.CompletedTask;
+                },
+            };
+            await connector.StartAsync();
+
+            var chromePath = new[] { @"C:\Program Files\Google\Chrome\Application\chrome.exe", @"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" }.FirstOrDefault(File.Exists)
+                ?? throw new Exception("installed Chrome not found");
+            var profile = Path.Combine(Path.GetTempPath(), "swarm-hidden-bench-" + Guid.NewGuid().ToString("N")[..8]);
+            using var chrome = Process.Start(new ProcessStartInfo(chromePath,
+                $"--remote-debugging-port={DevToolsPort} --user-data-dir=\"{profile}\" --no-first-run --no-default-browser-check " +
+                $"--ignore-certificate-errors-spki-list={server.CertSpkiSha256Base64} {baseUrl}/bench-hidden") { UseShellExecute = false })!;
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{DevToolsPort}/") };
+            try
+            {
+                await sessionUp.Task.WaitAsync(TimeSpan.FromSeconds(120));
+                var bench = await FindTargetAsync(http, "bench-hidden");
+                ProjectRunner.LogStatus($"[Bench.HiddenTab] session up (plain Chrome pid {chrome.Id}); visible {visible.TotalSeconds:0} s, background {hidden.TotalSeconds:0} s, visible {visibleAgain.TotalSeconds:0} s");
+                var v0 = await VisibilityAsync(bench.Ws);
+                if (v0 != "visible") throw new Exception($"the bench tab starts '{v0}', expected visible");
+
+                await Task.Delay(visible);
+                // Background it the way a user does: a new tab in front of it.
+                phase = "hidden";
+                (await http.SendAsync(new HttpRequestMessage(HttpMethod.Put, "json/new?about:blank"))).EnsureSuccessStatusCode();
+                await Task.Delay(1000);
+                var v1 = await VisibilityAsync(bench.Ws);
+                if (v1 != "hidden") throw new Exception($"the bench tab is '{v1}' behind a new tab, not hidden: the measurement would be invalid");
+                ProjectRunner.LogStatus("[Bench.HiddenTab] background tab confirmed (document.visibilityState == hidden)");
+                await Task.Delay(hidden);
+                var v2 = await VisibilityAsync(bench.Ws);
+                if (v2 != "hidden") throw new Exception($"the bench tab became '{v2}' during the background phase: the measurement is invalid");
+
+                phase = "visible-again";
+                (await http.GetAsync($"json/activate/{bench.Id}")).EnsureSuccessStatusCode();
+                await Task.Delay(visibleAgain);
+            }
+            finally
+            {
+                // Only this Chrome's own tree (its own profile), by PID: never by image name.
+                try { if (!chrome.HasExited) chrome.Kill(entireProcessTree: true); } catch { }
+                server.BenchEnroll = null;
+                try { await Task.Delay(1000); Directory.Delete(profile, true); } catch { }
+            }
+
+            // Report: per phase and per minute of the background phase, the largest gap between consecutive ticks.
+            List<(double At, uint Seq, string Phase)> a;
+            lock (arrivals) a = arrivals.ToList();
+            var gaps = a.Zip(a.Skip(1), (x, y) => (Gap: y.At - x.At, y.Phase, y.At)).ToList();
+            var hiddenStart = a.FirstOrDefault(x => x.Phase == "hidden").At;
+            object Summ(IEnumerable<double> g) { var s = g.OrderBy(x => x).ToArray(); return s.Length == 0 ? new { n = 0 } : new { n = s.Length, median = Math.Round(s[s.Length / 2]), p95 = Math.Round(s[Math.Min(s.Length - 1, (int)(s.Length * 0.95))]), max = Math.Round(s[^1]) }; }
+            var report = new
+            {
+                visible = Summ(gaps.Where(g => g.Phase == "visible").Select(g => g.Gap)),
+                hidden = Summ(gaps.Where(g => g.Phase == "hidden").Select(g => g.Gap)),
+                hiddenByMinute = gaps.Where(g => g.Phase == "hidden").GroupBy(g => (int)((g.At - hiddenStart) / 60000)).OrderBy(g => g.Key)
+                    .Select(g => new { minute = g.Key, ticks = g.Count(), maxGapMs = Math.Round(g.Max(x => x.Gap)) }).ToList(),
+                visibleAgain = Summ(gaps.Where(g => g.Phase == "visible-again").Select(g => g.Gap)),
+                ticks = a.Count,
+                sessionClosedAtMs = closedAt,
+                sessionClosedReason = closedReason,
+            };
+            var json = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
+            ProjectRunner.LogStatus("[Bench.HiddenTab] " + json);
+            await File.WriteAllTextAsync(Path.Combine(Environment.GetEnvironmentVariable("PMT_BENCH_OUT")?.Trim() ?? Path.GetTempPath(), "hidden-tab-bench.json"), json);
+        }
+
+        private static async Task<(string Id, string Ws)> FindTargetAsync(HttpClient http, string urlPart)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (true)
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(await http.GetStringAsync("json"));
+                    foreach (var t in doc.RootElement.EnumerateArray())
+                        if (t.GetProperty("type").GetString() == "page" && t.GetProperty("url").GetString()!.Contains(urlPart))
+                            return (t.GetProperty("id").GetString()!, t.GetProperty("webSocketDebuggerUrl").GetString()!);
+                }
+                catch (HttpRequestException) { }
+                if (DateTime.UtcNow > deadline) throw new Exception($"no DevTools target with '{urlPart}'");
+                await Task.Delay(250);
+            }
+        }
+
+        // One short CDP connection per check, closed again, so DevTools is not attached during the measurement.
+        private static async Task<string> VisibilityAsync(string wsUrl)
+        {
+            using var ws = new ClientWebSocket();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await ws.ConnectAsync(new Uri(wsUrl), cts.Token);
+            var req = Encoding.UTF8.GetBytes("{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"document.visibilityState\",\"returnByValue\":true}}");
+            await ws.SendAsync(req, WebSocketMessageType.Text, true, cts.Token);
+            var buf = new byte[64 * 1024];
+            while (true)
+            {
+                var ms = new MemoryStream();
+                WebSocketReceiveResult r;
+                do { r = await ws.ReceiveAsync(buf, cts.Token); ms.Write(buf, 0, r.Count); } while (!r.EndOfMessage);
+                using var doc = JsonDocument.Parse(ms.ToArray());
+                if (doc.RootElement.TryGetProperty("id", out var id) && id.GetInt32() == 1)
+                {
+                    var value = doc.RootElement.GetProperty("result").GetProperty("result").GetProperty("value").GetString()!;
+                    try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None); } catch { }
+                    return value;
+                }
+            }
+        }
+    }
+}

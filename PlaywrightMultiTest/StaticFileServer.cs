@@ -61,6 +61,8 @@ namespace PlaywrightMultiTest
             }
             return AppContext.BaseDirectory;
         }
+        /// <summary>Set by Bench.HiddenTabTimers: device public key hex in, enrollment JSON out (tracker, hive, root, registry).</summary>
+        public Func<string, Task<string>>? BenchEnroll { get; set; }
         public bool Running => runningTask?.IsCompleted == false;
         public void Start()
         {
@@ -94,6 +96,15 @@ namespace PlaywrightMultiTest
                 // WebTorrent-protocol tracker for the SwarmConnector tests (SpawnDev.RTC.Server).
                 app.UseWebSockets();
                 app.UseRtcSignaling("/announce");
+
+                // Bench.HiddenTabTimers: the bench page posts its device public key (hex) and gets back what it needs to join.
+                // 404 unless a bench has set BenchEnroll.
+                app.MapPost("/bench/enroll", async (HttpContext ctx) =>
+                {
+                    if (BenchEnroll == null) return Results.NotFound();
+                    using var reader = new StreamReader(ctx.Request.Body);
+                    return Results.Text(await BenchEnroll((await reader.ReadToEndAsync()).Trim()), "application/json");
+                });
 
                 // (optional) add headers that enables: window.crossOriginIsolated == true
                 app.Use(async (context, next) =>

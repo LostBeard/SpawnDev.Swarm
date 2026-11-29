@@ -109,7 +109,7 @@ namespace PlaywrightMultiTest
         // Status file for diagnosing startup hangs
         private static readonly string StatusFile = Path.Combine(
             AppContext.BaseDirectory, "..", "..", "..", "init_status.log");
-        private static void LogStatus(string msg)
+        internal static void LogStatus(string msg)
         {
             var tid = Environment.CurrentManagedThreadId;
             var isPool = Thread.CurrentThread.IsThreadPoolThread;
@@ -488,6 +488,15 @@ namespace PlaywrightMultiTest
                     var testCaseData = new TestCaseData(test).SetName(test.Name).SetCategory(test.TestTypeName ?? test.Name);
                     yield return testCaseData;
                 }
+            }
+
+            // Measurement only, never in a gate: Bench.HiddenTabTimers runs when PMT_BENCH=1 (about 9 minutes, its own browser).
+            if (Environment.GetEnvironmentVariable("PMT_BENCH")?.Trim() == "1" && TestableProjects.OfType<TestableBlazorWasm>().FirstOrDefault() is { } benchHost)
+            {
+                var minutes = double.TryParse(Environment.GetEnvironmentVariable("PMT_BENCH_HIDDEN_MINUTES")?.Trim(), out var m) ? m : 7;
+                foreach (var t in Synthetic(benchHost, "Bench", "HiddenTabTimers", async _ =>
+                    await HiddenTabBench.RunAsync(benchHost, TimeSpan.FromSeconds(60), TimeSpan.FromMinutes(minutes), TimeSpan.FromSeconds(30))))
+                    yield return t;
             }
 
             // A scope that selects nothing must FAIL, not pass green (same rule as the ILGPU harness).

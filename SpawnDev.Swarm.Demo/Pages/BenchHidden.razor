@@ -1,0 +1,86 @@
+@page "/bench-hidden"
+@using System.Net.Http.Json
+@using SpawnDev.Swarm.Identity
+@using SpawnDev.Swarm.Registry
+@using SpawnDev.Swarm.Transport
+@using SpawnDev.SpawnJS.Cryptography
+@implements IAsyncDisposable
+
+@*
+    Hidden-tab timer bench (PLAN-Swarm open item 3; Data, 2026-11-29). This tab is one end of a REAL Swarm session with a desktop
+    peer (the PlaywrightMultiTest process). It enrolls itself (posts its device public key to /bench/enroll and gets the signed
+    registry back), joins through the tracker, and sends a tick every second from a Task.Delay loop, the same kind of timer the
+    lease renewal and the session heartbeat use. The desktop records when ticks and heartbeats arrive while this tab is visible,
+    in the background, and visible again. Opened by Bench.HiddenTabTimers in a plain Chrome (no Playwright: a Playwright page
+    stays 'visible' even when minimized).
+*@
+
+<h3>Hidden-tab timer bench</h3>
+<div>Device key: <span id="pub">@PubHex</span></div>
+<div>State: <span id="state">@State</span></div>
+<div>Ticks sent: <span id="ticks">@TicksSent</span></div>
+
+@code {
+    [Inject] BrowserWASMCrypto Crypto { get; set; } = default!;
+    [Inject] HttpClient Http { get; set; } = default!;
+
+    /// <summary>The application type of a tick (payload: u32 sequence, i64 page-side milliseconds since join).</summary>
+    public const ushort TickType = 0x300;
+
+    private sealed record Enrollment(string Tracker, string Hive, string Root, string Registry);
+
+    string PubHex = "";
+    string State = "starting";
+    int TicksSent;
+    SwarmConnector? _connector;
+    readonly CancellationTokenSource _stop = new();
+
+    protected override async Task OnInitializedAsync()
+    {
+        try
+        {
+            var key = await SwarmKey.GenerateAsync(Crypto); // non-extractable, as a real device key
+            PubHex = Convert.ToHexString(key.PublicKey);
+            var response = await Http.PostAsync("bench/enroll", new StringContent(PubHex));
+            response.EnsureSuccessStatusCode();
+            var e = (await response.Content.ReadFromJsonAsync<Enrollment>())!;
+            var verifier = new RegistryVerifier(Crypto, Convert.FromHexString(e.Hive), Convert.FromHexString(e.Root));
+            var d = await verifier.AcceptAsync(Convert.FromBase64String(e.Registry));
+            if (d != RegistryDecision.Accepted) { State = "registry " + d; return; }
+            _connector = new SwarmConnector(Crypto, key, verifier, e.Tracker) { OnSession = OnSessionAsync };
+            await _connector.StartAsync();
+            State = "joined";
+        }
+        catch (Exception ex) { State = "error " + ex.Message; }
+    }
+
+    Task OnSessionAsync(SwarmSession session)
+    {
+        session.Start();
+        State = "session";
+        _ = session.Closed.ContinueWith(t => { State = "closed:" + t.Result; InvokeAsync(StateHasChanged); });
+        _ = TickLoopAsync(session);
+        InvokeAsync(StateHasChanged);
+        return Task.CompletedTask;
+    }
+
+    async Task TickLoopAsync(SwarmSession session)
+    {
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        uint seq = 0;
+        while (!_stop.IsCancellationRequested && !session.Closed.IsCompleted)
+        {
+            try { await Task.Delay(1000, _stop.Token); } catch (OperationCanceledException) { return; }
+            var payload = new byte[12];
+            BitConverter.TryWriteBytes(payload.AsSpan(0, 4), ++seq);
+            BitConverter.TryWriteBytes(payload.AsSpan(4, 8), started.ElapsedMilliseconds);
+            try { await session.SendAsync(TickType, payload); TicksSent++; } catch (InvalidOperationException) { return; }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _stop.Cancel();
+        if (_connector != null) await _connector.DisposeAsync();
+    }
+}
