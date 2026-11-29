@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Threading.Channels;
 using SpawnDev.RTC;
@@ -61,9 +62,16 @@ namespace SpawnDev.Swarm.Transport
     /// the moment the peer is revoked.</item>
     /// <item>Payloads larger than <see cref="MaxFragmentBytes"/> are fragmented; a reassembled message larger than
     /// <see cref="MaxMessageBytes"/> closes the session.</item>
-    /// <item><see cref="SendAsync"/> waits while the channel's buffered amount is above <see cref="HighWaterBytes"/>, so a slow
-    /// reader pushes back on the sender instead of growing a buffer. Inbound queues are bounded; a peer that overruns one
-    /// is closed.</item>
+    /// <item><see cref="SendAsync"/> waits while the channel's buffered amount is above <see cref="HighWaterBytes"/>, so the
+    /// sender is slowed to the network's pace.</item>
+    /// <item>Credit flow control, per channel and counted in wire frames (fragments count): a sender may have at most the
+    /// receiver's <see cref="ReceiveWindowFrames"/> frames outstanding. Each side starts with <see cref="InitialCreditFrames"/>
+    /// (so a peer can send before the other side calls <see cref="Start"/>), and <see cref="Start"/> grants the rest of the
+    /// window. The receiver returns a frame's credit only after it is processed: a non-final fragment once reassembled, a
+    /// whole message once its HANDLER RETURNS. So a slow handler slows the sender end to end, browser included, and a
+    /// message larger than the window still flows. Credit frames travel on the same channel, back to the sender, outside
+    /// the Seq and credit accounting. The inbound queue holds exactly one window; a peer that sends past its credit is
+    /// closed with <see cref="SwarmCloseReason.Overrun"/>.</item>
     /// </list>
     /// </summary>
     public sealed class SwarmSession : IDisposable
@@ -80,11 +88,24 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>Above this buffered amount, <see cref="SendAsync"/> waits for the channel to drain.</summary>
         public long HighWaterBytes { get; init; } = 1024 * 1024;
 
-        /// <summary>Most received messages queued PER CHANNEL before the peer is treated as overrunning.</summary>
-        public const int MaxQueuedMessages = 512;
+        /// <summary>
+        /// The credit each side assumes the other starts with, per channel, before any grant. Fixed by the protocol; it must
+        /// fit the channel wrapper's pre-start buffer (<see cref="Handshake.RtcSwarmControlChannel.MaxQueuedMessages"/>).
+        /// </summary>
+        public const int InitialCreditFrames = 32;
+
+        /// <summary>
+        /// This side's receive window per channel, in wire frames: the most frames the peer may have outstanding, and the
+        /// bound of the inbound queue. At least <see cref="InitialCreditFrames"/>. A 64 MiB message is about 1,030 frames; the
+        /// window need not hold a whole message, because fragments return their credit as they are reassembled.
+        /// </summary>
+        public int ReceiveWindowFrames { get; init; } = 256;
 
         // Envelope types below 16 are reserved for the session itself.
         private const ushort TypeFragment = 1;
+        private const ushort TypeCredit = 2;
+        // A peer granting more than this in total is malformed (it cannot have that many frames queued for us).
+        private const long MaxCredit = 1 << 24;
 
         private readonly IRTCDataChannel[] _channels;
         private readonly ulong[] _sendSeq = new ulong[2];
@@ -96,6 +117,13 @@ namespace SpawnDev.Swarm.Transport
         // applies backpressure by handling frames synchronously) never holds up a control message such as a Cancel.
         private readonly Channel<byte[]>[] _inboxes = new Channel<byte[]>[2];
         private readonly Dictionary<string, Reassembly>[] _reassembly = { new(), new() };
+        // Sending: Seq assignment and dc.Send happen under the channel's wire lock, so a credit frame sent from the receive
+        // side never interleaves with them. Credit the peer has granted us, and a signal replaced on every grant.
+        private readonly object[] _wireLocks = { new(), new() };
+        private readonly long[] _sendCredit = { InitialCreditFrames, InitialCreditFrames };
+        private readonly TaskCompletionSource[] _creditSignal = { new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        // Receiving: credit processed but not yet returned (touched only by that channel's pump).
+        private readonly int[] _pendingReturn = new int[2];
         private readonly TaskCompletionSource<SwarmCloseReason> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Task? _pump;
 
@@ -130,8 +158,6 @@ namespace SpawnDev.Swarm.Transport
             _controlWrapper = control;
             _bulkWrapper = bulk;
             _channels = new[] { control.DataChannel, bulk.DataChannel };
-            // FullMode.Wait so TryWrite returns false when full (DropWrite would drop silently and return true).
-            for (int i = 0; i < 2; i++) _inboxes[i] = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(MaxQueuedMessages) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
             _channels[0].OnClose += () => Close(SwarmCloseReason.ChannelClosed);
             _channels[1].OnClose += () => Close(SwarmCloseReason.ChannelClosed);
             _pc = control.PeerConnection;
@@ -156,10 +182,20 @@ namespace SpawnDev.Swarm.Transport
         public void Start()
         {
             if (_pump != null) return;
+            if (ReceiveWindowFrames < InitialCreditFrames) throw new InvalidOperationException($"ReceiveWindowFrames must be at least {InitialCreditFrames}.");
+            // The queue holds exactly one window (created here, after init properties are set). FullMode.Wait so TryWrite
+            // returns false when full (DropWrite would drop silently and return true).
+            for (int i = 0; i < 2; i++) _inboxes[i] = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(ReceiveWindowFrames) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
             foreach (var ch in _channels) ch.BufferedAmountLowThreshold = HighWaterBytes / 2;
             _controlWrapper.HandOff(m => Enqueue(SwarmChannelKind.Control, m));
             _bulkWrapper.HandOff(m => Enqueue(SwarmChannelKind.Bulk, m));
             _pump = Task.WhenAll(Task.Run(() => PumpAsync(SwarmChannelKind.Control)), Task.Run(() => PumpAsync(SwarmChannelKind.Bulk)));
+            // Open the rest of the window.
+            if (ReceiveWindowFrames > InitialCreditFrames)
+            {
+                SendCredit(SwarmChannelKind.Control, ReceiveWindowFrames - InitialCreditFrames);
+                SendCredit(SwarmChannelKind.Bulk, ReceiveWindowFrames - InitialCreditFrames);
+            }
             // The connection may already have failed before Start.
             OnConnectionState(_pc.ConnectionState);
         }
@@ -219,15 +255,69 @@ namespace SpawnDev.Swarm.Transport
                 }
                 finally { dc.OnBufferedAmountLow -= OnLow; }
             }
-            var seq = ++_sendSeq[(int)channel];
-            var bytes = new CanonicalWriter().U16(type).Bytes(msgId).U64(seq).Bytes(payload.Span).ToArray();
-            if (dc.ReadyState != "open") throw new InvalidOperationException($"The data channel is {dc.ReadyState}.");
-            try { dc.Send(bytes); }
-            catch (Exception ex) when (ex is not InvalidOperationException) { throw new InvalidOperationException($"Send failed: {ex.Message}", ex); }
+            // Credit: wait until the receiver has room for one more frame. Only this channel's send lock holder takes credit,
+            // so the check and the decrement below cannot race another sender.
+            var ch = (int)channel;
+            while (Interlocked.Read(ref _sendCredit[ch]) <= 0)
+            {
+                var signal = Volatile.Read(ref _creditSignal[ch]);
+                if (Interlocked.Read(ref _sendCredit[ch]) > 0) break;
+                await Task.WhenAny(signal.Task, _closed.Task).WaitAsync(ct);
+                if (_closed.Task.IsCompleted) throw new InvalidOperationException($"The session is closed ({_closed.Task.Result}).");
+            }
+            lock (_wireLocks[ch])
+            {
+                if (_closed.Task.IsCompleted) throw new InvalidOperationException($"The session is closed ({_closed.Task.Result}).");
+                var seq = ++_sendSeq[ch];
+                var bytes = new CanonicalWriter().U16(type).Bytes(msgId).U64(seq).Bytes(payload.Span).ToArray();
+                if (dc.ReadyState != "open") throw new InvalidOperationException($"The data channel is {dc.ReadyState}.");
+                try { dc.Send(bytes); }
+                catch (Exception ex) when (ex is not InvalidOperationException) { throw new InvalidOperationException($"Send failed: {ex.Message}", ex); }
+                Interlocked.Decrement(ref _sendCredit[ch]);
+            }
+        }
+
+        // A credit frame: an envelope of type 2 with a zero MsgId and Seq 0 (outside the Seq order: it is applied on arrival,
+        // not queued, so a busy pump cannot hold back the credit its own handler's sends are waiting for).
+        private void SendCredit(SwarmChannelKind channel, int frames)
+        {
+            var bytes = new CanonicalWriter().U16(TypeCredit).Bytes(new byte[16]).U64(0).Bytes(new CanonicalWriter().U32((uint)frames).ToArray()).ToArray();
+            lock (_wireLocks[(int)channel])
+            {
+                if (_closed.Task.IsCompleted) return;
+                try { _channels[(int)channel].Send(bytes); } catch { }
+            }
+        }
+
+        // Called by the channel's pump once a frame is fully processed; returns credit in batches of a quarter window.
+        private void ReturnCredit(SwarmChannelKind channel)
+        {
+            var ch = (int)channel;
+            if (++_pendingReturn[ch] < Math.Max(1, ReceiveWindowFrames / 4)) return;
+            var n = _pendingReturn[ch];
+            _pendingReturn[ch] = 0;
+            SendCredit(channel, n);
         }
 
         private void Enqueue(SwarmChannelKind channel, byte[] message)
         {
+            if (message.Length >= 2 && BinaryPrimitives.ReadUInt16LittleEndian(message) == TypeCredit)
+            {
+                uint grant;
+                try
+                {
+                    var r = new CanonicalReader(message, maxLength: 64);
+                    r.U16(); var id = r.Bytes(); var seq = r.U64(); var body = r.Bytes(); r.End();
+                    var b = new CanonicalReader(body, maxLength: 8); grant = b.U32(); b.End();
+                    if (id.Length != 16 || seq != 0 || grant == 0) throw new CanonicalFormatException("Bad credit frame.");
+                }
+                catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); return; }
+                var ch = (int)channel;
+                if (Interlocked.Add(ref _sendCredit[ch], grant) > MaxCredit) { Close(SwarmCloseReason.Malformed); return; }
+                Interlocked.Exchange(ref _creditSignal[ch], new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+                return;
+            }
+            // A full queue means the peer sent past its credit.
             if (!_inboxes[(int)channel].Writer.TryWrite(message)) Close(SwarmCloseReason.Overrun);
         }
 
@@ -254,11 +344,13 @@ namespace SpawnDev.Swarm.Transport
                     if (type == TypeFragment)
                     {
                         if (!TryReassemble(channel, msgId, payload, out var complete, out var realType)) return;
-                        if (complete == null) continue;
+                        if (complete == null) { ReturnCredit(channel); continue; }
                         type = realType; payload = complete;
                     }
 
                     if (!await DispatchAsync(new SwarmMessage(type, msgId, seq, channel, payload))) return;
+                    // The handler has returned: only now does this frame's credit go back to the sender.
+                    ReturnCredit(channel);
                 }
             }
             catch (ChannelClosedException) { }
@@ -316,7 +408,9 @@ namespace SpawnDev.Swarm.Transport
         {
             if (!_closed.TrySetResult(reason)) return;
             _pc.OnConnectionStateChange -= OnConnectionState;
-            foreach (var inbox in _inboxes) inbox.Writer.TryComplete();
+            foreach (var inbox in _inboxes) inbox?.Writer.TryComplete();
+            // Wake a sender waiting for credit (it sees the close).
+            foreach (var s in _creditSignal) s.TrySetResult();
             foreach (var ch in _channels) { try { ch.Close(); } catch { } }
         }
 

@@ -36,7 +36,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         /// Connects two peer connections with swarm-ctl and swarm-bulk, wraps each channel the moment it opens, runs the
         /// handshake on swarm-ctl, and creates (not starts) a session on each side.
         /// </summary>
-        private async Task<SessionPair> ConnectSessionsAsync(SwarmRole roleA = SwarmRole.Worker, SwarmRole roleB = SwarmRole.Worker, long? highWaterA = null)
+        private async Task<SessionPair> ConnectSessionsAsync(SwarmRole roleA = SwarmRole.Worker, SwarmRole roleB = SwarmRole.Worker, long? highWaterA = null, int? windowB = null)
         {
             var s = await NewSwarmAsync();
             var a = await SwarmKey.GenerateAsync(Crypto);
@@ -91,7 +91,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             {
                 PcA = pcA, PcB = pcB, CtlA = ctlA, BulkA = bulkA,
                 A = highWaterA is long hw ? new SwarmSession(ra.PeerDevicePublicKey!, va, ctlA, bulkA) { HighWaterBytes = hw } : new SwarmSession(ra.PeerDevicePublicKey!, va, ctlA, bulkA),
-                B = new SwarmSession(rb.PeerDevicePublicKey!, vb, ctlB, bulkB),
+                B = windowB is int w ? new SwarmSession(rb.PeerDevicePublicKey!, vb, ctlB, bulkB) { ReceiveWindowFrames = w } : new SwarmSession(rb.PeerDevicePublicKey!, vb, ctlB, bulkB),
                 VerifierA = va, VerifierB = vb, Swarm = s, KeyA = a, KeyB = b,
             };
         }
@@ -277,7 +277,10 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             Expect(handled == 1, $"{handled} messages handled, expected only the first");
         }
 
-        /// <summary>A peer that floods past the bounded inbound queue is closed; an unrelated session keeps working.</summary>
+        /// <summary>
+        /// A peer that sends past its credit (raw frames, bypassing its own session, which would wait) overruns the
+        /// one-window inbound queue and is closed; an unrelated session keeps working.
+        /// </summary>
         [TestMethod(Timeout = 90_000)]
         public async Task Session_Overrun_ClosesOnlyThatPeer()
         {
@@ -290,16 +293,57 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             flood.A.Start(); flood.B.Start(); calm.A.Start(); calm.B.Start();
             try
             {
-                for (int i = 0; i < SwarmSession.MaxQueuedMessages + 100 && !flood.B.Closed.IsCompleted; i++)
-                    await flood.A.SendAsync(100, new byte[] { 1 });
+                for (ulong i = 1; i <= (ulong)flood.B.ReceiveWindowFrames + 100 && !flood.B.Closed.IsCompleted; i++)
+                {
+                    flood.CtlA.DataChannel.Send(new CanonicalWriter().U16(100).Bytes(new byte[16]).U64(i).Bytes(new byte[] { 1 }).ToArray());
+                    if (i % 32 == 0) await Task.Delay(1);
+                }
             }
-            catch (InvalidOperationException) { }       // A's side sees the close once B shuts the channels
+            catch { }                                    // the channel closes under the flood once B shuts it
             var reason = await Within(flood.B.Closed, 15000, "the flooded side to close");
             Expect(reason == SwarmCloseReason.Overrun, $"expected Overrun, got {reason}");
             await calm.A.SendAsync(100, new byte[] { 1 });
             await Within(calmGot.Task.ContinueWith(_ => 0), 10000, "the calm session's message");
             Expect(!calm.B.Closed.IsCompleted, "the calm session closed");
             stuck.TrySetResult();
+        }
+
+        /// <summary>
+        /// A slow consumer slows the sender instead of being overrun (Data, 2026-11-29): B's handler is held, so B returns no
+        /// credit and A's sends wait once A has a window outstanding; B stays open; on release every message arrives. Then a
+        /// message far larger than the window (fragments return credit as they are reassembled) still gets through.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Session_SlowConsumer_SlowsSender()
+        {
+            const int window = SwarmSession.InitialCreditFrames;   // the smallest window: 32 frames
+            using var p = await ConnectSessionsAsync(windowB: window);
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var received = 0;
+            const int messages = 200;
+            var all = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            byte[]? big = null;
+            var bigGot = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            p.B.Register(100, SwarmRole.Worker, async _ => { await gate.Task; if (Interlocked.Increment(ref received) == messages) all.TrySetResult(); });
+            p.B.Register(101, SwarmRole.Worker, m => { big = m.Payload; bigGot.TrySetResult(); return Task.CompletedTask; });
+            p.A.Start(); p.B.Start();
+            var sent = 0;
+            var sender = Task.Run(async () => { for (int i = 0; i < messages; i++) { await p.A.SendAsync(100, new byte[] { (byte)i }); Interlocked.Increment(ref sent); } });
+            await Task.Delay(3000);
+            var sentWhileHeld = Volatile.Read(ref sent);
+            Expect(!p.B.Closed.IsCompleted, $"B closed while its handler was slow: {(p.B.Closed.IsCompleted ? p.B.Closed.Result : default)}");
+            Expect(!sender.IsCompleted, "every send completed while B's handler was held: no backpressure");
+            Expect(sentWhileHeld <= window + 1, $"{sentWhileHeld} sends completed while B held its handler; the window is {window}");
+            gate.TrySetResult();
+            await Within(all.Task.ContinueWith(_ => 0), 60000, "every message after release");
+            await sender;
+            Expect(!p.B.Closed.IsCompleted, "B closed after release");
+
+            var payload = new byte[4 * 1024 * 1024];   // ~65 fragments, twice the window
+            new Random(7).NextBytes(payload);
+            await p.A.SendAsync(101, payload, SwarmChannelKind.Bulk);
+            await Within(bigGot.Task.ContinueWith(_ => 0), 60000, "the 4 MiB message");
+            Expect(big!.AsSpan().SequenceEqual(payload), "the 4 MiB message arrived altered");
         }
 
         /// <summary>
