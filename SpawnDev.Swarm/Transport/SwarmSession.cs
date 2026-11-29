@@ -183,10 +183,13 @@ namespace SpawnDev.Swarm.Transport
             RegisterCore(type, minimumRole, handler);
         }
 
-        // Swarm's own services (types 16 to 255).
-        internal void RegisterService(ushort type, SwarmRole minimumRole, Func<SwarmMessage, Task> handler)
+        // Swarm's own services (types 16 to 255). The minimum role comes from the one table, SwarmServiceTypes.MinimumRole:
+        // a service type without a row cannot be registered.
+        internal void RegisterService(ushort type, Func<SwarmMessage, Task> handler)
         {
             if (type < 16 || type >= FirstApplicationType) throw new ArgumentOutOfRangeException(nameof(type));
+            if (!SwarmServiceTypes.MinimumRole.TryGetValue(type, out var minimumRole))
+                throw new InvalidOperationException($"Service type {type} has no row in SwarmServiceTypes.MinimumRole.");
             RegisterCore(type, minimumRole, handler);
         }
 

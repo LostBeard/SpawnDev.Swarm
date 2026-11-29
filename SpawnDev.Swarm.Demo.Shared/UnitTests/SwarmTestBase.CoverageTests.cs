@@ -1,0 +1,160 @@
+using System.Reflection;
+using SpawnDev.Swarm.Canonical;
+using SpawnDev.Swarm.Registry;
+using SpawnDev.Swarm.Transport;
+using SpawnDev.UnitTesting;
+
+namespace SpawnDev.Swarm.Demo.Shared.UnitTests
+{
+    /// <summary>PLAN-Swarm tests 7 (authorization table), 12 (chunk reassembly), 19 (per-channel Seq under load), 22 (non-extractable key).</summary>
+    public abstract partial class SwarmTestBase
+    {
+        private static readonly SwarmRole[] AllRoles = { SwarmRole.Worker, SwarmRole.Coordinator, SwarmRole.Admin, SwarmRole.Owner };
+
+        /// <summary>
+        /// Test 7. Every service-type constant in <see cref="SwarmServiceTypes"/> has a row in its table (so adding a type without
+        /// one fails here), and every service type is sent from a peer of every role: delivered when the role meets the row,
+        /// otherwise the session closes Unauthorized without calling the handler. An unregistered service type closes UnknownType.
+        /// </summary>
+        [TestMethod(Timeout = 240_000)]
+        public async Task Authorization_Table_EveryTypeFromEveryRole()
+        {
+            var constants = typeof(SwarmServiceTypes).GetFields(BindingFlags.Public | BindingFlags.Static)
+                .Where(f => f.IsLiteral && f.FieldType == typeof(ushort)).Select(f => (f.Name, Type: (ushort)f.GetRawConstantValue()!)).ToList();
+            Expect(constants.Count > 0, "no service-type constants found");
+            foreach (var (name, type) in constants)
+            {
+                Expect(SwarmServiceTypes.MinimumRole.ContainsKey(type), $"service type {name} ({type}) has no row in SwarmServiceTypes.MinimumRole");
+                Expect(type >= 16 && type < SwarmSession.FirstApplicationType, $"service type {name} ({type}) is outside 16-255");
+            }
+            Expect(SwarmServiceTypes.MinimumRole.Count == constants.Count, "the table has a row for a type with no constant");
+
+            // The expected roles are written HERE, not read from the table under test: a test that took them from
+            // SwarmServiceTypes passed with the lease row opened to Workers (red check, 2026-11-29). A new service type fails
+            // this until its row is added here too, which is the point: every new type gets a reviewed role.
+            var expected = new Dictionary<ushort, SwarmRole>
+            {
+                [SwarmServiceTypes.Lease] = SwarmRole.Coordinator,
+            };
+            foreach (var (name, type) in constants)
+                Expect(expected.TryGetValue(type, out var want) && SwarmServiceTypes.MinimumRole[type] == want,
+                    $"service type {name} ({type}): table says {SwarmServiceTypes.MinimumRole[type]}, the reviewed role is {(expected.TryGetValue(type, out var w) ? w.ToString() : "missing from this test")}");
+
+            foreach (var (name, type) in constants)
+            {
+                var min = expected[type];
+                foreach (var role in AllRoles)
+                {
+                    using var p = await ConnectSessionsAsync(roleA: role, roleB: SwarmRole.Worker);
+                    var handled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    p.B.RegisterService(type, _ => { handled.TrySetResult(); return Task.CompletedTask; });
+                    p.A.Start(); p.B.Start();
+                    await p.A.SendServiceAsync(type, new byte[] { 1 }, SwarmChannelKind.Control);
+                    if (role >= min)
+                    {
+                        await Within(handled.Task.ContinueWith(_ => 0), 10000, $"{name} from {role} to be delivered");
+                        Expect(!p.B.Closed.IsCompleted, $"{name} from {role}: delivered but the session closed ({(p.B.Closed.IsCompleted ? p.B.Closed.Result : default)})");
+                    }
+                    else
+                    {
+                        var reason = await Within(p.B.Closed, 10000, $"{name} from {role} to close the session");
+                        Expect(reason == SwarmCloseReason.Unauthorized, $"{name} from {role}: expected Unauthorized, got {reason}");
+                        Expect(!handled.Task.IsCompleted, $"{name} from {role}: the handler ran for an unauthorized sender");
+                    }
+                }
+            }
+
+            // A service type with no handler on the receiver (and no row) closes UnknownType.
+            using (var q = await ConnectSessionsAsync(roleA: SwarmRole.Owner))
+            {
+                q.A.Start(); q.B.Start();
+                await q.A.SendServiceAsync(255, new byte[] { 1 }, SwarmChannelKind.Control);
+                var reason = await Within(q.B.Closed, 10000, "an unregistered service type to close the session");
+                Expect(reason == SwarmCloseReason.UnknownType, $"unregistered service type: expected UnknownType, got {reason}");
+            }
+        }
+
+        /// <summary>
+        /// Test 12. Hand-built fragment streams on swarm-bulk, each on a fresh session: a chunk out of order, a total that changes
+        /// mid-message (the P2P ReceiveChunk bug), a duplicate chunk, and an oversized total all close the session Malformed, and
+        /// no partial message reaches the handler.
+        /// </summary>
+        [TestMethod(Timeout = 180_000)]
+        public async Task Fragments_Malformed_CloseSession()
+        {
+            byte[] Frag(byte[] msgId, ulong seq, uint index, uint count, int bytes = 1000) =>
+                new CanonicalWriter().U16(1).Bytes(msgId).U64(seq)
+                    .Bytes(new CanonicalWriter().U16(0x164).U32(index).U32(count).Bytes(new byte[bytes]).ToArray()).ToArray();
+            var cases = new (string Name, Func<byte[], byte[][]> Frames)[]
+            {
+                ("out of order", id => new[] { Frag(id, 1, 1, 3) }),
+                ("total changes", id => new[] { Frag(id, 1, 0, 3), Frag(id, 2, 1, 5) }),
+                ("duplicate chunk", id => new[] { Frag(id, 1, 0, 3), Frag(id, 2, 0, 3) }),
+                ("oversized total", id => new[] { Frag(id, 1, 0, uint.MaxValue) }),
+            };
+            foreach (var (name, frames) in cases)
+            {
+                using var p = await ConnectSessionsAsync();
+                var handled = false;
+                p.B.Register(0x164, SwarmRole.Worker, _ => { handled = true; return Task.CompletedTask; });
+                p.A.Start(); p.B.Start();
+                var id = new byte[16]; new Random(name.Length).NextBytes(id);
+                foreach (var f in frames(id)) p.BulkA.DataChannel.Send(f);
+                var reason = await Within(p.B.Closed, 10000, $"{name}: B to close");
+                Expect(reason == SwarmCloseReason.Malformed, $"{name}: expected Malformed, got {reason} ({p.B.CloseDetail})");
+                Expect(!handled, $"{name}: a partial message reached the handler");
+            }
+        }
+
+        /// <summary>
+        /// Test 19. Both channels busy at once (a stream of control messages and a stream of large fragmented bulk messages, sent
+        /// concurrently, with a bulk handler that yields): every message arrives once, in order per channel, and the session
+        /// stays open. Seq is counted per channel because SCTP does not order across streams.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Session_PerChannelSeq_BothChannelsBusy()
+        {
+            using var p = await ConnectSessionsAsync();
+            const int ctlCount = 400, bulkCount = 24;
+            var ctlGot = new List<int>(); var bulkGot = new List<int>();
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Check() { lock (ctlGot) lock (bulkGot) if (ctlGot.Count == ctlCount && bulkGot.Count == bulkCount) done.TrySetResult(); }
+            p.B.Register(0x164, SwarmRole.Worker, m =>
+            {
+                var i = BitConverter.ToInt32(m.Payload, 0);
+                if (m.Channel == SwarmChannelKind.Control) lock (ctlGot) ctlGot.Add(i); else lock (bulkGot) bulkGot.Add(i);
+                Check();
+                return m.Channel == SwarmChannelKind.Bulk ? Task.Delay(5) : Task.CompletedTask;
+            });
+            p.A.Start(); p.B.Start();
+            var ctl = Task.Run(async () => { for (int i = 0; i < ctlCount; i++) await p.A.SendAsync(0x164, BitConverter.GetBytes(i), SwarmChannelKind.Control); });
+            var bulk = Task.Run(async () =>
+            {
+                var big = new byte[256 * 1024];
+                for (int i = 0; i < bulkCount; i++) { BitConverter.TryWriteBytes(big, i); await p.A.SendAsync(0x164, big, SwarmChannelKind.Bulk); }
+            });
+            await Within(Task.WhenAll(ctl, bulk).ContinueWith(t => { if (t.IsFaulted) throw t.Exception!; return 0; }), 60000, "both senders");
+            await Within(done.Task.ContinueWith(_ => 0), 60000, "every message on both channels");
+            Expect(!p.B.Closed.IsCompleted, $"the session closed: {(p.B.Closed.IsCompleted ? p.B.Closed.Result : default)} ({p.B.CloseDetail})");
+            Expect(ctlGot.SequenceEqual(Enumerable.Range(0, ctlCount)), "control messages out of order or missing");
+            Expect(bulkGot.SequenceEqual(Enumerable.Range(0, bulkCount)), "bulk messages out of order or missing");
+        }
+
+        /// <summary>
+        /// Test 22. A device key is generated non-extractable (as <see cref="Identity.SwarmKey.GenerateAsync"/> does by default):
+        /// exporting its private key must fail. Where the platform cannot enforce that, the test fails with the reason, so the
+        /// gap is visible rather than skipped silently.
+        /// </summary>
+        [TestMethod]
+        public async Task Keys_NonExtractable_PrivateKeyCannotBeExported()
+        {
+            var key = await Crypto.GenerateEd25519Key(false);
+            byte[]? exported = null;
+            Exception? refused = null;
+            try { exported = await Crypto.ExportPrivateKeyPkcs8(key); }
+            catch (Exception ex) { refused = ex; }
+            Expect(refused != null && exported == null,
+                $"{Crypto.GetType().Name}: a non-extractable Ed25519 private key was exported ({exported?.Length ?? 0} bytes PKCS#8)");
+        }
+    }
+}

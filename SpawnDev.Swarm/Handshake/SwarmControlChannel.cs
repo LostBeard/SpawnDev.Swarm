@@ -19,7 +19,10 @@ namespace SpawnDev.Swarm.Handshake
         /// <summary>The DTLS fingerprints the DTLS layer verified for this connection, or null if DTLS has not completed.</summary>
         Task<RTCDtlsFingerprints?> GetVerifiedFingerprintsAsync();
 
-        /// <summary>Closes the channel.</summary>
+        /// <summary>
+        /// Closes the channel AND its connection, after what was just sent (such as a Reject) has left. Called when a handshake or
+        /// pairing fails: an unauthenticated peer keeps no connection.
+        /// </summary>
         void Close();
     }
 
@@ -104,7 +107,24 @@ namespace SpawnDev.Swarm.Handshake
         public void Close()
         {
             _inbox.Writer.TryComplete(new InvalidOperationException("The control channel was closed."));
+            // Close the whole CONNECTION, not just this channel (PLAN-Swarm: anything before authentication that is not a
+            // handshake frame "closes the connection"). A data-channel close is local only on desktop (no SCTP stream reset), so
+            // closing only swarm-ctl left the peer's connection, and swarm-bulk, open until its own timeout.
+            _ = CloseConnectionAfterDrainAsync();
+        }
+
+        // SpawnDev.RTC's close sends SCTP ABORT first, which discards queued data: wait (bounded) for what was just sent, such as
+        // a Reject naming the reason, to leave before closing.
+        private async Task CloseConnectionAfterDrainAsync()
+        {
+            var deadline = Environment.TickCount64 + 1000;
+            try
+            {
+                while (_dc.ReadyState == "open" && _dc.BufferedAmount > 0 && Environment.TickCount64 < deadline) await Task.Delay(10);
+            }
+            catch { }
             try { _dc.Close(); } catch { }
+            try { _pc.Close(); } catch { }
         }
 
         /// <inheritdoc/>

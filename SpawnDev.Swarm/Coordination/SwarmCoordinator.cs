@@ -63,7 +63,7 @@ namespace SpawnDev.Swarm.Coordination
     public sealed class SwarmCoordinator : IDisposable
     {
         /// <summary>The envelope type of a lease. Types 16 to 255 are reserved for Swarm's own services.</summary>
-        public const ushort LeaseType = 16;
+        public const ushort LeaseType = SwarmServiceTypes.Lease;
 
         /// <summary>The longest lease duration a member accepts.</summary>
         public static readonly TimeSpan MaxLeaseDuration = TimeSpan.FromMinutes(10);
@@ -154,7 +154,7 @@ namespace SpawnDev.Swarm.Coordination
         /// </summary>
         public void Attach(SwarmSession session)
         {
-            session.RegisterService(LeaseType, SwarmRole.Coordinator, m => OnLeaseMessageAsync(session, m));
+            session.RegisterService(LeaseType, m => OnLeaseMessageAsync(session, m));
             lock (_sessions) _sessions.Add(session);
             _ = session.Closed.ContinueWith(_ => { lock (_sessions) _sessions.Remove(session); }, TaskScheduler.Default);
             _ = SendFreshRenewalAsync(session);
