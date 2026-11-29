@@ -169,14 +169,31 @@ namespace SpawnDev.Swarm.Transport
             _pc.OnConnectionStateChange += OnConnectionState;
         }
 
+        /// <summary>The first envelope type an application may use. Types below 16 belong to the session, 16 to 255 to Swarm's own services (such as <see cref="Coordination.SwarmCoordinator.LeaseType"/>).</summary>
+        public const ushort FirstApplicationType = 256;
+
         /// <summary>
-        /// Registers the handler for an application message type (16 and up). <paramref name="minimumRole"/> is required:
-        /// a message of this type from a peer whose current role is lower closes the session.
+        /// Registers the handler for an application message type (<see cref="FirstApplicationType"/> and up).
+        /// <paramref name="minimumRole"/> is required: a message of this type from a peer whose current role is lower closes
+        /// the session.
         /// </summary>
         public void Register(ushort type, SwarmRole minimumRole, Func<SwarmMessage, Task> handler)
         {
-            if (type < 16) throw new ArgumentOutOfRangeException(nameof(type), "Types below 16 are reserved for the session.");
+            if (type < FirstApplicationType) throw new ArgumentOutOfRangeException(nameof(type), $"Types below {FirstApplicationType} are reserved for the session and Swarm's services.");
+            RegisterCore(type, minimumRole, handler);
+        }
+
+        // Swarm's own services (types 16 to 255).
+        internal void RegisterService(ushort type, SwarmRole minimumRole, Func<SwarmMessage, Task> handler)
+        {
+            if (type < 16 || type >= FirstApplicationType) throw new ArgumentOutOfRangeException(nameof(type));
+            RegisterCore(type, minimumRole, handler);
+        }
+
+        private void RegisterCore(ushort type, SwarmRole minimumRole, Func<SwarmMessage, Task> handler)
+        {
             if (_pump != null) throw new InvalidOperationException("Register every handler before Start.");
+            if (_handlers.ContainsKey(type)) throw new InvalidOperationException($"Type {type} already has a handler.");
             _handlers[type] = (minimumRole, handler);
         }
 
@@ -216,9 +233,21 @@ namespace SpawnDev.Swarm.Transport
         /// Sends one message, fragmenting it when larger than <see cref="MaxFragmentBytes"/>. Waits while the channel's buffered
         /// amount is above <see cref="HighWaterBytes"/>, so the caller is slowed to the network's pace.
         /// </summary>
-        public async Task SendAsync(ushort type, ReadOnlyMemory<byte> payload, SwarmChannelKind channel = SwarmChannelKind.Control, CancellationToken cancellationToken = default)
+        public Task SendAsync(ushort type, ReadOnlyMemory<byte> payload, SwarmChannelKind channel = SwarmChannelKind.Control, CancellationToken cancellationToken = default)
         {
-            if (type < 16) throw new ArgumentOutOfRangeException(nameof(type), "Types below 16 are reserved for the session.");
+            if (type < FirstApplicationType) throw new ArgumentOutOfRangeException(nameof(type), $"Types below {FirstApplicationType} are reserved for the session and Swarm's services.");
+            return SendCoreAsync(type, payload, channel, cancellationToken);
+        }
+
+        // Swarm's own services (types 16 to 255).
+        internal Task SendServiceAsync(ushort type, ReadOnlyMemory<byte> payload, SwarmChannelKind channel, CancellationToken cancellationToken = default)
+        {
+            if (type < 16 || type >= FirstApplicationType) throw new ArgumentOutOfRangeException(nameof(type));
+            return SendCoreAsync(type, payload, channel, cancellationToken);
+        }
+
+        private async Task SendCoreAsync(ushort type, ReadOnlyMemory<byte> payload, SwarmChannelKind channel, CancellationToken cancellationToken)
+        {
             var lk = _sendLocks[(int)channel];
             await lk.WaitAsync(cancellationToken);
             try

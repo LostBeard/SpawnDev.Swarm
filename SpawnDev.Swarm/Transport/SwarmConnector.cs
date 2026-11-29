@@ -51,6 +51,12 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>The handshake timeout for each peer.</summary>
         public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(15);
 
+        /// <summary>
+        /// Sets the tracker WebSocket's options before every connect (desktop): for example, pin a self-hosted tracker's
+        /// self-signed certificate. Null in the browser, where the page's TLS applies.
+        /// </summary>
+        public Action<System.Net.WebSockets.ClientWebSocketOptions>? ConfigureSocket { get; init; }
+
         /// <summary>How many offers each announce carries.</summary>
         public int NumWant { get; init; } = 5;
 
@@ -83,7 +89,7 @@ namespace SpawnDev.Swarm.Transport
             _handler.OnPeerConnectionCreated = OnPeerConnectionCreated;
             _handler.OnPeerConnection += OnPeerConnection;
             _handler.OnDataChannel += OnDataChannel;
-            _client = new TrackerSignalingClient(_trackerUrl, RandomNumberGenerator.GetBytes(20));
+            _client = new TrackerSignalingClient(_trackerUrl, RandomNumberGenerator.GetBytes(20), ConfigureSocket);
             _client.Subscribe(_room, _handler);
             await _client.AnnounceAsync(_room, new AnnounceOptions { Event = "started", NumWant = NumWant }, cancellationToken);
         }

@@ -44,7 +44,24 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var reg = await RegistryAsync(s, 1, new[] { Member(a.PublicKey, roleA), Member(b.PublicKey, roleB) });
             var va = await PairedVerifierAsync(s, reg);
             var vb = await PairedVerifierAsync(s, reg);
+            var l = await ConnectLinkAsync(a, va, b, vb);
+            return new SessionPair
+            {
+                PcA = l.PcA, PcB = l.PcB, CtlA = l.CtlA, BulkA = l.BulkA,
+                A = highWaterA is long hw ? new SwarmSession(b.PublicKey, va, l.CtlA, l.BulkA) { HighWaterBytes = hw } : new SwarmSession(b.PublicKey, va, l.CtlA, l.BulkA),
+                B = windowB is int w ? new SwarmSession(a.PublicKey, vb, l.CtlB, l.BulkB) { ReceiveWindowFrames = w } : new SwarmSession(a.PublicKey, vb, l.CtlB, l.BulkB),
+                VerifierA = va, VerifierB = vb, Swarm = s, KeyA = a, KeyB = b,
+            };
+        }
 
+        private sealed record SessionLink(IRTCPeerConnection PcA, IRTCPeerConnection PcB, RtcSwarmControlChannel CtlA, RtcSwarmControlChannel BulkA, RtcSwarmControlChannel CtlB, RtcSwarmControlChannel BulkB);
+
+        /// <summary>
+        /// Connects two devices over REAL RTC with swarm-ctl and swarm-bulk, wraps each channel the moment it opens, and runs
+        /// the handshake on swarm-ctl (both sides must succeed). Sessions are left to the caller.
+        /// </summary>
+        private async Task<SessionLink> ConnectLinkAsync(SwarmKey a, RegistryVerifier va, SwarmKey b, RegistryVerifier vb)
+        {
             var pcA = RTCPeerConnectionFactory.Create(new RTCPeerConnectionConfig());
             var pcB = RTCPeerConnectionFactory.Create(new RTCPeerConnectionConfig());
             pcA.OnIceCandidate += c => { if (c != null) _ = pcB.AddIceCandidate(c); };
@@ -87,13 +104,8 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var hb = new SwarmHandshake(Crypto, b, vb).RunAsync(ctlB);
             var (ra, rb) = (await ha, await hb);
             if (!ra.Succeeded || !rb.Succeeded) throw new Exception($"test setup: handshake failed ({ra.Failure} / {rb.Failure})");
-            return new SessionPair
-            {
-                PcA = pcA, PcB = pcB, CtlA = ctlA, BulkA = bulkA,
-                A = highWaterA is long hw ? new SwarmSession(ra.PeerDevicePublicKey!, va, ctlA, bulkA) { HighWaterBytes = hw } : new SwarmSession(ra.PeerDevicePublicKey!, va, ctlA, bulkA),
-                B = windowB is int w ? new SwarmSession(rb.PeerDevicePublicKey!, vb, ctlB, bulkB) { ReceiveWindowFrames = w } : new SwarmSession(rb.PeerDevicePublicKey!, vb, ctlB, bulkB),
-                VerifierA = va, VerifierB = vb, Swarm = s, KeyA = a, KeyB = b,
-            };
+            if (!ra.PeerDevicePublicKey!.AsSpan().SequenceEqual(b.PublicKey) || !rb.PeerDevicePublicKey!.AsSpan().SequenceEqual(a.PublicKey)) throw new Exception("test setup: handshake authenticated the wrong keys");
+            return new SessionLink(pcA, pcB, ctlA, bulkA, ctlB, bulkB);
         }
 
         private static async Task<T> Within<T>(Task<T> task, int ms, string what)
@@ -109,19 +121,19 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             using var p = await ConnectSessionsAsync();
             var got = new List<SwarmMessage>();
             var two = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            p.B.Register(100, SwarmRole.Worker, m => { lock (got) { got.Add(m); if (got.Count == 2) two.TrySetResult(); } return Task.CompletedTask; });
+            p.B.Register(0x164, SwarmRole.Worker, m => { lock (got) { got.Add(m); if (got.Count == 2) two.TrySetResult(); } return Task.CompletedTask; });
             p.A.Start(); p.B.Start();
             var small = new byte[] { 1, 2, 3 };
             var large = new byte[1024 * 1024];
             new Random(42).NextBytes(large);
-            await p.A.SendAsync(100, small, SwarmChannelKind.Control);
-            await p.A.SendAsync(100, large, SwarmChannelKind.Bulk);
+            await p.A.SendAsync(0x164, small, SwarmChannelKind.Control);
+            await p.A.SendAsync(0x164, large, SwarmChannelKind.Bulk);
             await Within(two.Task.ContinueWith(_ => 0), 30000, "both messages");
             var ctl = got.Single(m => m.Channel == SwarmChannelKind.Control);
             var bulk = got.Single(m => m.Channel == SwarmChannelKind.Bulk);
             Expect(ctl.Payload.AsSpan().SequenceEqual(small), "small payload differs");
             Expect(bulk.Payload.AsSpan().SequenceEqual(large), $"1 MiB payload differs ({bulk.Payload.Length} bytes received)");
-            Expect(ctl.Type == 100 && bulk.Type == 100, "wrong type after reassembly");
+            Expect(ctl.Type == 0x164 && bulk.Type == 0x164, "wrong type after reassembly");
             Expect(!p.B.Closed.IsCompleted, $"session closed: {(p.B.Closed.IsCompleted ? p.B.Closed.Result : SwarmCloseReason.Open)}");
         }
 
@@ -136,16 +148,16 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var bulkStuck = new TaskCompletionSource();
             var bulkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var controlGot = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            p.B.Register(100, SwarmRole.Worker, m =>
+            p.B.Register(0x164, SwarmRole.Worker, m =>
             {
                 if (m.Channel == SwarmChannelKind.Bulk) { bulkEntered.TrySetResult(); return bulkStuck.Task; }
                 controlGot.TrySetResult();
                 return Task.CompletedTask;
             });
             p.A.Start(); p.B.Start();
-            await p.A.SendAsync(100, new byte[] { 1 }, SwarmChannelKind.Bulk);
+            await p.A.SendAsync(0x164, new byte[] { 1 }, SwarmChannelKind.Bulk);
             await Within(bulkEntered.Task.ContinueWith(_ => 0), 10000, "the bulk handler to start");
-            await p.A.SendAsync(100, new byte[] { 2 }, SwarmChannelKind.Control);
+            await p.A.SendAsync(0x164, new byte[] { 2 }, SwarmChannelKind.Control);
             await Within(controlGot.Task.ContinueWith(_ => 0), 10000, "the control message while bulk is stuck");
             bulkStuck.TrySetResult();
         }
@@ -159,13 +171,13 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         public async Task Session_PeerVanishes_ClosesSession()
         {
             using var p = await ConnectSessionsAsync();
-            p.B.Register(100, SwarmRole.Worker, _ => Task.CompletedTask);
+            p.B.Register(0x164, SwarmRole.Worker, _ => Task.CompletedTask);
             p.A.Start(); p.B.Start();
             try { p.PcA.Close(); } catch { }
             var reason = await Within(p.B.Closed, 45000, "B to notice A vanished");
             Expect(reason is SwarmCloseReason.ConnectionLost or SwarmCloseReason.ChannelClosed, $"expected ConnectionLost or ChannelClosed, got {reason}");
             var threw = false;
-            try { await p.B.SendAsync(100, new byte[] { 1 }); } catch (InvalidOperationException) { threw = true; }
+            try { await p.B.SendAsync(0x164, new byte[] { 1 }); } catch (InvalidOperationException) { threw = true; }
             Expect(threw, "sending on a closed session did not fail");
         }
 
@@ -178,10 +190,10 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         public async Task Session_LocalClose_PeerSeesRemoteClosed()
         {
             using var p = await ConnectSessionsAsync();
-            p.A.Register(100, SwarmRole.Worker, _ => Task.CompletedTask);
-            p.B.Register(100, SwarmRole.Worker, _ => Task.CompletedTask);
+            p.A.Register(0x164, SwarmRole.Worker, _ => Task.CompletedTask);
+            p.B.Register(0x164, SwarmRole.Worker, _ => Task.CompletedTask);
             p.A.Start(); p.B.Start();
-            await p.A.SendAsync(100, new byte[] { 1 });
+            await p.A.SendAsync(0x164, new byte[] { 1 });
             p.A.Close();
             var reason = await Within(p.B.Closed, 5000, "B to learn A closed");
             Expect(reason == SwarmCloseReason.RemoteClosed, $"expected RemoteClosed, got {reason}");
@@ -193,9 +205,9 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         public async Task Session_HandlerThrows_ClosesSession()
         {
             using var p = await ConnectSessionsAsync();
-            p.B.Register(100, SwarmRole.Worker, _ => throw new FormatException("bad input from test"));
+            p.B.Register(0x164, SwarmRole.Worker, _ => throw new FormatException("bad input from test"));
             p.A.Start(); p.B.Start();
-            await p.A.SendAsync(100, new byte[] { 1 });
+            await p.A.SendAsync(0x164, new byte[] { 1 });
             var reason = await Within(p.B.Closed, 10000, "B to close");
             Expect(reason == SwarmCloseReason.HandlerFailed, $"expected HandlerFailed, got {reason}");
             Expect(p.B.CloseDetail?.Contains("bad input from test") == true, $"CloseDetail does not carry the exception: {p.B.CloseDetail}");
@@ -211,9 +223,9 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             using var p = await ConnectSessionsAsync();
             var got = new List<byte>();
             var five = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            p.B.Register(100, SwarmRole.Worker, m => { lock (got) { got.Add(m.Payload[0]); if (got.Count == 5) five.TrySetResult(); } return Task.CompletedTask; });
+            p.B.Register(0x164, SwarmRole.Worker, m => { lock (got) { got.Add(m.Payload[0]); if (got.Count == 5) five.TrySetResult(); } return Task.CompletedTask; });
             p.A.Start();
-            for (byte i = 1; i <= 5; i++) await p.A.SendAsync(100, new[] { i });
+            for (byte i = 1; i <= 5; i++) await p.A.SendAsync(0x164, new[] { i });
             await Task.Delay(500);          // all five are on B's side before B starts
             p.B.Start();
             await Within(five.Task.ContinueWith(_ => 0), 10000, "five early messages");
@@ -226,9 +238,9 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         {
             using var p = await ConnectSessionsAsync(roleA: SwarmRole.Worker);
             var ran = false;
-            p.B.Register(200, SwarmRole.Coordinator, _ => { ran = true; return Task.CompletedTask; });
+            p.B.Register(0x1C8, SwarmRole.Coordinator, _ => { ran = true; return Task.CompletedTask; });
             p.A.Start(); p.B.Start();
-            await p.A.SendAsync(200, new byte[] { 9 });
+            await p.A.SendAsync(0x1C8, new byte[] { 9 });
             var reason = await Within(p.B.Closed, 10000, "B to close");
             Expect(reason == SwarmCloseReason.Unauthorized, $"expected Unauthorized, got {reason}");
             Expect(!ran, "the handler ran for an unauthorized sender");
@@ -239,9 +251,9 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         public async Task Session_UnknownType_Closes()
         {
             using var p = await ConnectSessionsAsync();
-            p.B.Register(100, SwarmRole.Worker, _ => Task.CompletedTask);
+            p.B.Register(0x164, SwarmRole.Worker, _ => Task.CompletedTask);
             p.A.Start(); p.B.Start();
-            await p.A.SendAsync(101, new byte[] { 1 });
+            await p.A.SendAsync(0x165, new byte[] { 1 });
             var reason = await Within(p.B.Closed, 10000, "B to close");
             Expect(reason == SwarmCloseReason.UnknownType, $"expected UnknownType, got {reason}");
         }
@@ -252,15 +264,15 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         {
             using var p = await ConnectSessionsAsync();
             var count = 0;
-            p.B.Register(100, SwarmRole.Worker, _ => { Interlocked.Increment(ref count); return Task.CompletedTask; });
+            p.B.Register(0x164, SwarmRole.Worker, _ => { Interlocked.Increment(ref count); return Task.CompletedTask; });
             p.A.Start(); p.B.Start();
-            await p.A.SendAsync(100, new byte[] { 1 });
+            await p.A.SendAsync(0x164, new byte[] { 1 });
             var deadline = DateTime.UtcNow.AddSeconds(10);
             while (Volatile.Read(ref count) == 0 && DateTime.UtcNow < deadline) await Task.Delay(20);
             Expect(count == 1, "the first message was not delivered");
             var revoking = await RegistryAsync(p.Swarm, 2, new[] { Member(p.KeyA.PublicKey), Member(p.KeyB.PublicKey) }, new[] { new SwarmRevocation(p.KeyA.PublicKey, 3, "lost") });
             Expect(await p.VerifierB.AcceptAsync(revoking.ToWire()) == RegistryDecision.Accepted, "test setup: revoking registry rejected");
-            await p.A.SendAsync(100, new byte[] { 2 });
+            await p.A.SendAsync(0x164, new byte[] { 2 });
             var reason = await Within(p.B.Closed, 10000, "B to close");
             Expect(reason == SwarmCloseReason.Revoked, $"expected Revoked, got {reason}");
             Expect(count == 1, $"a message from the revoked peer was handled ({count} handled)");
@@ -271,7 +283,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         public async Task Session_RevokedPeer_OnRegistryChangedCloses()
         {
             using var p = await ConnectSessionsAsync();
-            p.B.Register(100, SwarmRole.Worker, _ => Task.CompletedTask);
+            p.B.Register(0x164, SwarmRole.Worker, _ => Task.CompletedTask);
             p.A.Start(); p.B.Start();
             p.B.OnRegistryChanged();
             Expect(!p.B.Closed.IsCompleted, "OnRegistryChanged closed a session whose peer is still enrolled");
@@ -288,11 +300,11 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         {
             using var p = await ConnectSessionsAsync();
             var handled = 0;
-            p.B.Register(100, SwarmRole.Worker, _ => { Interlocked.Increment(ref handled); return Task.CompletedTask; });
+            p.B.Register(0x164, SwarmRole.Worker, _ => { Interlocked.Increment(ref handled); return Task.CompletedTask; });
             p.A.Start(); p.B.Start();
-            await p.A.SendAsync(100, new byte[] { 1 });   // Seq 1 on swarm-ctl
+            await p.A.SendAsync(0x164, new byte[] { 1 });   // Seq 1 on swarm-ctl
             // Hand-built envelope reusing Seq 1 on the same channel, sent raw past A's session.
-            var replay = new CanonicalWriter().U16(100).Bytes(new byte[16]).U64(1).Bytes(new byte[] { 2 }).ToArray();
+            var replay = new CanonicalWriter().U16(0x164).Bytes(new byte[16]).U64(1).Bytes(new byte[] { 2 }).ToArray();
             p.CtlA.DataChannel.Send(replay);
             var reason = await Within(p.B.Closed, 10000, "B to close");
             Expect(reason == SwarmCloseReason.SeqViolation, $"expected SeqViolation, got {reason}");
@@ -309,22 +321,22 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             using var flood = await ConnectSessionsAsync();
             using var calm = await ConnectSessionsAsync();
             var stuck = new TaskCompletionSource();     // B's handler never returns, so its queue only fills
-            flood.B.Register(100, SwarmRole.Worker, _ => stuck.Task);
+            flood.B.Register(0x164, SwarmRole.Worker, _ => stuck.Task);
             var calmGot = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            calm.B.Register(100, SwarmRole.Worker, _ => { calmGot.TrySetResult(); return Task.CompletedTask; });
+            calm.B.Register(0x164, SwarmRole.Worker, _ => { calmGot.TrySetResult(); return Task.CompletedTask; });
             flood.A.Start(); flood.B.Start(); calm.A.Start(); calm.B.Start();
             try
             {
                 for (ulong i = 1; i <= (ulong)flood.B.ReceiveWindowFrames + 100 && !flood.B.Closed.IsCompleted; i++)
                 {
-                    flood.CtlA.DataChannel.Send(new CanonicalWriter().U16(100).Bytes(new byte[16]).U64(i).Bytes(new byte[] { 1 }).ToArray());
+                    flood.CtlA.DataChannel.Send(new CanonicalWriter().U16(0x164).Bytes(new byte[16]).U64(i).Bytes(new byte[] { 1 }).ToArray());
                     if (i % 32 == 0) await Task.Delay(1);
                 }
             }
             catch { }                                    // the channel closes under the flood once B shuts it
             var reason = await Within(flood.B.Closed, 15000, "the flooded side to close");
             Expect(reason == SwarmCloseReason.Overrun, $"expected Overrun, got {reason}");
-            await calm.A.SendAsync(100, new byte[] { 1 });
+            await calm.A.SendAsync(0x164, new byte[] { 1 });
             await Within(calmGot.Task.ContinueWith(_ => 0), 10000, "the calm session's message");
             Expect(!calm.B.Closed.IsCompleted, "the calm session closed");
             stuck.TrySetResult();
@@ -346,11 +358,11 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var all = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             byte[]? big = null;
             var bigGot = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            p.B.Register(100, SwarmRole.Worker, async _ => { await gate.Task; if (Interlocked.Increment(ref received) == messages) all.TrySetResult(); });
-            p.B.Register(101, SwarmRole.Worker, m => { big = m.Payload; bigGot.TrySetResult(); return Task.CompletedTask; });
+            p.B.Register(0x164, SwarmRole.Worker, async _ => { await gate.Task; if (Interlocked.Increment(ref received) == messages) all.TrySetResult(); });
+            p.B.Register(0x165, SwarmRole.Worker, m => { big = m.Payload; bigGot.TrySetResult(); return Task.CompletedTask; });
             p.A.Start(); p.B.Start();
             var sent = 0;
-            var sender = Task.Run(async () => { for (int i = 0; i < messages; i++) { await p.A.SendAsync(100, new byte[] { (byte)i }); Interlocked.Increment(ref sent); } });
+            var sender = Task.Run(async () => { for (int i = 0; i < messages; i++) { await p.A.SendAsync(0x164, new byte[] { (byte)i }); Interlocked.Increment(ref sent); } });
             await Task.Delay(3000);
             var sentWhileHeld = Volatile.Read(ref sent);
             Expect(!p.B.Closed.IsCompleted, $"B closed while its handler was slow: {(p.B.Closed.IsCompleted ? p.B.Closed.Result : default)}");
@@ -363,7 +375,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
 
             var payload = new byte[4 * 1024 * 1024];   // ~65 fragments, twice the window
             new Random(7).NextBytes(payload);
-            await p.A.SendAsync(101, payload, SwarmChannelKind.Bulk);
+            await p.A.SendAsync(0x165, payload, SwarmChannelKind.Bulk);
             await Within(bigGot.Task.ContinueWith(_ => 0), 60000, "the 4 MiB message");
             Expect(big!.AsSpan().SequenceEqual(payload), "the 4 MiB message arrived altered");
         }
@@ -379,7 +391,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var received = 0;
             var all = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             const int messages = 40;   // 2.4 MB: enough to pass the 128 KiB mark many times; desktop SCTP drains slowly at this mark
-            p.B.Register(100, SwarmRole.Worker, _ => { if (Interlocked.Increment(ref received) == messages) all.TrySetResult(); return Task.CompletedTask; });
+            p.B.Register(0x164, SwarmRole.Worker, _ => { if (Interlocked.Increment(ref received) == messages) all.TrySetResult(); return Task.CompletedTask; });
             var a = p.A;
             var dc = p.BulkA.DataChannel;
             p.B.Start();
@@ -388,7 +400,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var payload = new byte[60 * 1024];
             for (int i = 0; i < messages; i++)
             {
-                await a.SendAsync(100, payload, SwarmChannelKind.Bulk);
+                await a.SendAsync(0x164, payload, SwarmChannelKind.Bulk);
                 maxBuffered = Math.Max(maxBuffered, dc.BufferedAmount);
             }
             await Within(all.Task.ContinueWith(_ => 0), 60000, "all messages to arrive");

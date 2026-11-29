@@ -109,5 +109,7 @@ namespace SpawnDev.Swarm.Identity
         public const string Registry = "SpawnDev.Swarm/v1/registry";
         /// <summary>A root rotation record.</summary>
         public const string RootRotation = "SpawnDev.Swarm/v1/root-rotation";
+        /// <summary>The coordinator lease.</summary>
+        public const string Lease = "SpawnDev.Swarm/v1/lease";
     }
 }

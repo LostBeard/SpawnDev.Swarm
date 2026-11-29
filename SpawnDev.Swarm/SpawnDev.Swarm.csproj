@@ -18,6 +18,11 @@
 		<PackageReference Include="SpawnDev.SpawnJS.Cryptography" Version="2.1.2" />
 	</ItemGroup>
 
+	<!-- The shared tests send hand-built service frames (forged leases) through SwarmSession.SendServiceAsync. -->
+	<ItemGroup>
+		<InternalsVisibleTo Include="SpawnDev.Swarm.Demo.Shared" />
+	</ItemGroup>
+
 	<!-- SpawnDev.RTC: the handshake binds to IRTCPeerConnection.GetDtlsFingerprintsAsync (RTC 7f51be8, unreleased).
 	     Same conditional pattern SpawnDev.RTC uses for its SIPSorcery fork:
 	       * The RTC repo checked out beside this one (Projects\SpawnDev.RTC\SpawnDev.RTC): ProjectReference.

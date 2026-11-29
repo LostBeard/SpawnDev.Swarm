@@ -200,6 +200,8 @@ namespace PlaywrightMultiTest
                         testableProject.Server.Start();
                         // Desktop test subprocesses inherit this, so they can reach the same server and tracker (as the ML runner).
                         Environment.SetEnvironmentVariable("TEST_SERVER_URL", baseUrl);
+                        // ...and pin its certificate by hash (DesktopSwarmTests), so the run does not depend on the machine trusting it.
+                        Environment.SetEnvironmentVariable("TEST_SERVER_CERT_SHA256", testableProject.Server.CertSha256);
 
                         // create a playwright browser, navigate to the app, and enumerate the tests
                         LogStatus("Creating Playwright instance...");
@@ -248,7 +250,11 @@ namespace PlaywrightMultiTest
                                     "--allow-file-access-from-files",
                                     // WebRTC: fake media devices for testing (no real camera/mic needed)
                                     "--use-fake-device-for-media-stream",
-                                    "--use-fake-ui-for-media-stream"
+                                    "--use-fake-ui-for-media-stream",
+                                    // Trust exactly the test server's certificate, by its public key, so the lane does not
+                                    // depend on the machine trusting it (GATEGAMER does not: ERR_CERT_AUTHORITY_INVALID,
+                                    // 2026-11-29). Chrome honours this only with a user data dir, which this profile is.
+                                    $"--ignore-certificate-errors-spki-list={testableProject.Server.CertSpkiSha256Base64}",
                                 }
                             }).ConfigureAwait(false);
                         testableProject.Browser = testableProject.BrowserContext.Browser;
@@ -346,6 +352,12 @@ namespace PlaywrightMultiTest
                     catch (Exception ex)
                     {
                         LogStatus($"Error initializing {project.Name}: {ex.Message}");
+                        // A lane that cannot start must FAIL the run, never vanish from it. MEASURED in SpawnDev.RTC's copy of
+                        // this runner on GATEGAMER 2026-11-29: the page did not load (ERR_CERT_AUTHORITY_INVALID), this catch
+                        // only logged, and the run reported green numbers with every browser test missing.
+                        var initTest = new ProjectTest(testableProject, $"Init {project.Name}");
+                        initTest.SetError($"Browser lane did not start: {ex.Message}");
+                        testableProject.Tests.Add(initTest);
                     }
                 }
                 else if (project.AppProjectType == ProjectType.Exe)
