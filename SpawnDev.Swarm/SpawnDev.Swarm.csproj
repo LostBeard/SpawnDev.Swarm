@@ -18,4 +18,15 @@
 		<PackageReference Include="SpawnDev.SpawnJS.Cryptography" Version="2.1.2" />
 	</ItemGroup>
 
+	<!-- SpawnDev.RTC: the handshake binds to IRTCPeerConnection.GetDtlsFingerprintsAsync (RTC 7f51be8, unreleased).
+	     Same conditional pattern SpawnDev.RTC uses for its SIPSorcery fork:
+	       * The RTC repo checked out beside this one (Projects\SpawnDev.RTC\SpawnDev.RTC): ProjectReference.
+	       * Otherwise: the package, which needs SpawnDev.RTC 2.5.0 (the first release with the fingerprint API). -->
+	<ItemGroup Condition="Exists('$(MSBuildThisFileDirectory)..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj')">
+		<ProjectReference Include="..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj" />
+	</ItemGroup>
+	<ItemGroup Condition="!Exists('$(MSBuildThisFileDirectory)..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj')">
+		<PackageReference Include="SpawnDev.RTC" Version="2.5.0" />
+	</ItemGroup>
+
 </Project>

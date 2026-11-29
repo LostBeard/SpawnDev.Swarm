@@ -2,7 +2,7 @@
 
 **Authors:** TJ (Captain) + Seven. **Security review:** Data (required before anything builds on the handshake).
 **Date:** 2026-11-29
-**Status:** Spec reviewed by Data (2026-11-29); cleared to build once SAS commit-before-reveal and fingerprint capture were in (both are). Nothing built yet.
+**Status:** Spec reviewed by Data (2026-11-29). Built so far: canonical bytes, keys, verified registry and root rotation (093faff); the handshake over real RTC on both lanes (this commit). Next: pairing (commit-before-reveal SAS), per-channel Seq + relayed-message rules, the authorization gate, term-and-lease, bulk channel.
 **Context:** `SpawnDev.Hive/Plans/PLAN-Hive.md` (github.com/LostBeard/SpawnDev.Hive). Swarm is the layer under both SpawnDev.Hive and SpawnDev.ILGPU.P2P, and it depends on neither.
 
 ---
