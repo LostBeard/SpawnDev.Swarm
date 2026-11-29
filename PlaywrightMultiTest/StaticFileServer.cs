@@ -1,9 +1,10 @@
-﻿using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging;
 using System.Net;
+using SpawnDev.RTC.Server.Extensions;
 
 namespace PlaywrightMultiTest
 {
@@ -78,7 +79,9 @@ namespace PlaywrightMultiTest
 
                 app = builder.Build();
 
+                // WebTorrent-protocol tracker for the SwarmConnector tests (SpawnDev.RTC.Server).
                 app.UseWebSockets();
+                app.UseRtcSignaling("/announce");
 
                 // (optional) add headers that enables: window.crossOriginIsolated == true
                 app.Use(async (context, next) =>
