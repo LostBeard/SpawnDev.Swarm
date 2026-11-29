@@ -2,7 +2,7 @@
 
 **Authors:** TJ (Captain) + Seven. **Security review:** Data (required before anything builds on the handshake).
 **Date:** 2026-11-29
-**Status:** Spec for review. Nothing built yet.
+**Status:** Spec reviewed by Data (2026-11-29); cleared to build once SAS commit-before-reveal and fingerprint capture were in (both are). Nothing built yet.
 **Context:** `SpawnDev.Hive/Plans/PLAN-Hive.md` (github.com/LostBeard/SpawnDev.Hive). Swarm is the layer under both SpawnDev.Hive and SpawnDev.ILGPU.P2P, and it depends on neither.
 
 ---
@@ -62,13 +62,15 @@ Registry {
 Role = Worker | Coordinator | Admin | Owner
 ```
 
-- **Root of trust:** each device **pins** the root owner public key at pairing (below). The pin never changes from network input.
+- **Root of trust:** each device **pins** the root owner public key at pairing (below). The pin changes only through a `RootRotation` record: `{ HiveId, OldRootPub, NewRootPub, Seq }`, signed by the **current** root and naming its successor. A device re-pins only by verifying one against its current pin. Nothing else on the network can change the pin. Rotation needs the current root's signature, so a root key that is lost before it signs a rotation ends the hive. The owner should rotate to (or pre-sign a rotation for) a backup key kept offline. (Data, 2026-11-29.)
 - **Accepting a registry** requires all of:
   1. `HiveId` matches;
   2. `Seq` is greater than the current verified seq;
-  3. `Signer` is the pinned root, or an owner listed in the **current verified** registry;
+  3. `Signer` is the pinned root, or an owner listed in the **current verified** registry who is **not revoked** in it;
   4. `Sig` verifies over the canonical bytes;
   5. at least one owner remains.
+
+  `IssuedAt` is informational only and never trusted.
 
   Otherwise the registry is rejected and the attempt logged. There is no "accept anything when empty" path. A device without a verified registry accepts only a registry signed by the pinned root.
 - **Role lookups** (`HasRole`) read only the current verified registry.
@@ -79,41 +81,68 @@ Role = Worker | Coordinator | Admin | Owner
 
 The QR code is the out-of-band trust channel, and it has to be scanned physically.
 
-1. The owner device shows a QR code containing `{ HiveId, RootOwnerPub, PairingToken (32 random bytes, single use, expires in minutes), signaling info }`.
-2. The new device scans it, pins `RootOwnerPub`, generates its device key, and connects through signaling.
-3. On that connection, the new device sends `EnrollRequest { DevicePub, Label, TokenProof }`, where `TokenProof = HMAC-SHA256(PairingToken, canonical(DevicePub, Label, DTLS binding))`. The DTLS binding is defined under the handshake.
-4. Both screens show a **6-digit short authentication string** derived from a hash of the transcript: tokens, both device keys, both DTLS fingerprints. The owner confirms the strings match, then approves.
-5. The owner device signs a new registry that adds the member (role Worker by default), and sends it to the new device. The new device verifies it against its pin.
+1. The owner device (O) shows a QR code containing `{ HiveId, RootOwnerPub, PairingToken (32 random bytes, single use, expires in minutes), signaling info }`.
+2. The new device (N) scans it, pins `RootOwnerPub`, generates its device key, and connects through signaling.
+3. On that connection, N sends `EnrollRequest { DevicePub_N, Label, TokenProof, Commit_N }`:
+   - `TokenProof = HMAC-SHA256(PairingToken, canonical(DevicePub_N, Label, Fp_N, Fp_O))`.
+   - `Commit_N = SHA-256(canonical("SpawnDev.Swarm/v1/sas-commit", Nonce_N, Fp_N, DevicePub_N))`, with `Nonce_N` 32 random bytes kept secret for now.
+   - The token only gates who may request enrollment at all. It does not authenticate N, because anyone who saw the QR code has it.
+4. **Commit before reveal** (Data, 2026-11-29, ZRTP / Bluetooth numeric-comparison style). O receives `Commit_N`, then sends `{ Nonce_O, DevicePub_O }`. O's fingerprint is already bound by DTLS. Only after receiving that does N send `Reveal { Nonce_N }`, and O checks it against `Commit_N`. A mismatch aborts the pairing and burns the token.
+5. Both screens show a **6-digit short authentication string**: `SAS = trunc20bits(SHA-256(canonical("SpawnDev.Swarm/v1/sas", Nonce_N, Nonce_O, Fp_N, Fp_O, DevicePub_N, DevicePub_O)))`, with the fingerprints as each side sees them. The owner confirms the strings match, then approves.
+6. O signs a new registry that adds N (role Worker by default), and sends it. N verifies it against its pin.
 
-Anyone who sees the QR code but is not the device on screen fails at step 4. A token is consumed on first use, whether or not it succeeded.
+**Why the commitment matters.** A 6-digit SAS is about 20 bits. Without the commitment, a man in the middle holding the QR code could grind its own DTLS cert, key or nonce in milliseconds until both screens show the same code. With it, the attacker must fix its values in one direction before it learns the other side's nonce:
+- toward O, the attacker is the committer;
+- toward N, N's nonce stays hidden until the attacker has sent its own.
+
+So it gets one guess at a 1-in-a-million match. A token is consumed on first use, whether or not it succeeded.
 
 ## Handshake (every connection, before anything else)
 
 Run on the `swarm-ctl` data channel as soon as it opens, in both directions at once:
 
 1. `Hello { Version, HiveId, DevicePub, Nonce (32 random bytes), RegistrySeq }`
-2. `Proof { Sig_device( canonical("SpawnDev.Swarm/v1/handshake", HiveId, NoncePeer, NonceOwn, FpLocal, FpRemote, DevicePubOwn, DevicePubPeer) ) }`
-   - `FpLocal` / `FpRemote` are the DTLS certificate fingerprints of this connection **as the signer sees them**.
-   - The verifier rebuilds the bytes from its own view, with the fingerprints swapped.
+2. `Proof { Sig_device( canonical("SpawnDev.Swarm/v1/handshake", T, FpLocal, FpRemote) ) }`
+   - `T` is the **transcript hash over both complete Hello messages** (Data, 2026-11-29): `SHA-256` of the two Hellos' canonical bytes, ordered by `DevicePub` bytes so both sides compute the same `T`. Every Hello field is covered, so a version downgrade or a swapped `RegistrySeq` breaks the proof.
+   - `FpLocal` / `FpRemote` are the DTLS certificate fingerprints of this connection **as the signer sees them**. The verifier rebuilds the bytes from its own view, with the fingerprints swapped.
    - A man in the middle terminates DTLS separately on each side, so the two sides see different fingerprints and the proof fails. This also defeats a malicious signaling tracker that rewrites SDP.
+   - **Fingerprint canonical form:** the hash algorithm name in lowercase (as in SDP, for example `sha-256`), then the digest in lowercase hex with no colons.
+   - **Versions:** a peer rejects a `Hello` whose `Version` is below its own minimum. It never falls back to an older handshake.
 3. The verifier checks that the peer's `DevicePub` is an active, unrevoked member of its verified registry. If the peer's `RegistrySeq` is higher, it requests the registry and verifies it first, by the rules above.
 4. **Until both proofs verify, only `Hello`, `Proof`, `RegistryRequest`, `RegistryResponse` and `EnrollRequest` (pairing only) are accepted.** Anything else closes the connection. A timeout also closes it.
 5. On success, the session records the authenticated `DevicePub` and its current role. The role is re-read from the registry on every registry change.
 
-**Prerequisite in SpawnDev.RTC (Rule 2):**
-- An API that returns **the local and remote DTLS fingerprints that the DTLS layer actually verified**, on both platforms.
-- Browser: the browser enforces that the remote certificate matches the SDP `a=fingerprint`, so the fingerprints come from the current descriptions.
-- Desktop: we must **verify that the bundled SipSorcery fork rejects a remote certificate that does not match the SDP fingerprint**. If it does not, that gets fixed in SpawnDev.RTC first, because without it the binding means nothing.
+**Prerequisite in SpawnDev.RTC (Rule 2):** an API returning **the local and remote DTLS fingerprints that the DTLS layer actually verified, captured when DTLS completed**, on both platforms.
+- **Browser:** the browser enforces that the remote certificate matches the SDP `a=fingerprint`. Read the fingerprints from `currentLocalDescription` / `currentRemoteDescription` (never the pending ones) when `swarm-ctl` opens, and keep them for the life of the connection.
+- **Desktop (bundled SipSorcery fork): enforcement confirmed by Data.**
+  - `DoDtlsHandshake` compares the remote cert chain[0] fingerprint, using the SDP-named algorithm, with `RemotePeerDtlsFingerprint`, and calls `Close("dtls fingerprint mismatch")` (`SpawnDev.RTC/Src/sipsorcery/src/SIPSorcery/net/WebRTC/RTCPeerConnection.cs:1770-1777`).
+  - A missing `a=fingerprint` fails `setRemoteDescription` with `DtlsFingerprintMissing` (`:743`).
+- **Caveats the API must handle:**
+  - **(a)** `RemotePeerDtlsFingerprint` is overwritten by any later `setRemoteDescription` (renegotiation) with no new DTLS handshake (`:733`). The API returns the value captured at DTLS completion, never the live property.
+  - **(b)** Only one `a=fingerprint` line is parsed.
+- **Red-check before anything relies on it:** a test that tampers the SDP fingerprint and expects the connection to fail, desktop to desktop and browser to desktop. A second test confirms that renegotiation does not change the reported fingerprint.
 - Today SpawnDev.RTC exposes the descriptions but no fingerprint API. RTC is not held on the board; whoever edits it claims it there first.
 
 ## Messages after the handshake
 
 ```
-Envelope { Type (u16), MsgId (16 random bytes), Seq (u64 per connection, strictly increasing), Timestamp, Payload }
+Envelope { Type (u16), MsgId (16 random bytes), Seq (u64 per CHANNEL, strictly increasing), Timestamp, Payload }
 ```
 
-- **Direct-link messages** rely on DTLS (integrity and confidentiality to the authenticated peer) and need no signature of their own. A `Seq` that is not strictly increasing closes the connection.
-- **Relayed or persisted messages** carry the originator's device signature over canonical bytes with their own domain tag. These are messages that outlive the link or are forwarded: the registry, leases, role-change requests, revocation notices. Receivers keep a seen-`MsgId` window and reject timestamps outside the allowed skew.
+- **Direct-link messages** rely on DTLS (integrity and confidentiality to the authenticated peer) and need no signature of their own.
+  - `Seq` is counted **per channel**, because SCTP does not order messages across streams, so `swarm-ctl` and `swarm-bulk` each keep their own counter (Data, 2026-11-29).
+  - A `Seq` that is not strictly increasing on its channel closes the connection.
+- **Relayed or persisted messages** carry the originator's device signature over canonical bytes with their own domain tag. These are messages that outlive the link or are forwarded: the registry, leases, role-change requests, revocation notices.
+  - **The seen-`MsgId` window is not the only replay defense**, because it lives in memory and a restart empties it. Every relayed type also carries a monotonic field or a short expiry, so a replay is harmless after a restart too:
+
+    | Relayed type | Monotonic field or expiry |
+    |---|---|
+    | Registry | `Seq` |
+    | Lease | `Term` |
+    | Role request | `{ Nonce, Expiry }` |
+    | Revocation | tied to a registry `Seq` |
+
+  - **Parameters:** the allowed clock skew `S` defaults to 5 minutes, and the seen-id window `W` defaults to 10 minutes. `W >= S` always holds, and the constructor refuses settings that break it. Messages whose timestamps fall outside `S` are rejected.
 
 ## Authorization: one gate, nothing is exempt
 
@@ -124,11 +153,13 @@ Envelope { Type (u16), MsgId (16 random bytes), Seq (u64 per connection, strictl
 ## Coordination: term and lease
 
 - **Eligible:** authenticated, online members with role at least Coordinator, ranked by registry `Priority` (descending), then by `DevicePub` bytes.
-- **Holding the lease:** the coordinator broadcasts `Lease { Term, CoordinatorPub, ExpiresAt }`, signed with its device key, and renews it every L/3.
+- **Holding the lease:** the coordinator broadcasts `Lease { Term, CoordinatorPub, Duration }`, signed with its device key, and renews it every L/3.
+  - The lease carries a **duration, not an absolute expiry**, because browser clocks drift (Data, 2026-11-29). Each receiver times it with its own monotonic clock, starting from when it received the lease.
 - **Accepting a lease:** a member accepts it only if the signer is eligible, and either the term is higher than the current one, or the term is equal and the signer ranks at least as high.
 - **Expiry:** when the lease expires without renewal, the top-ranked online eligible member claims `Term + 1`.
+  - "Online" is a local judgment, so two members can claim `Term + 1` at the same moment. The equal-term rank rule resolves that deterministically, and a test covers that exact race.
 - **Partition heal:** the higher term wins, and on an equal term the higher rank wins. This is deterministic, with no quorum needed.
-- **Owner override:** an owner device can sign a `Lease` at a new term naming any eligible member.
+- **Owner override:** an owner device can sign a `Lease` at a new term naming a member. Members accept the override only if the named member is eligible in the **current** verified registry.
 - **Coordinator state** (the Hive planner's) is soft state, rebuilt from fresh adverts after every takeover. Nothing needs durable consensus.
 
 ## Transport and flow control
@@ -165,6 +196,19 @@ Desktop-to-desktop and browser-to-desktop over real SpawnDev.RTC:
 11. Flow control: a slow reader does not grow memory without bound, and an overrunning peer is closed.
 12. Chunk reassembly: out-of-order chunks, a changing `TotalChunks`, duplicate chunks, and oversized totals.
 13. Pairing: a used token is refused, an expired token is refused, and a mismatched short code blocks enrollment.
+
+Added from Data's review (2026-11-29):
+
+14. SDP fingerprint tampering is rejected, desktop to desktop and browser to desktop. Renegotiation does not change the reported fingerprint.
+15. SAS commit-before-reveal: a reveal that does not match its commitment aborts the pairing. An attacker that changes its values after seeing the other side's commitment fails.
+16. A version downgrade in `Hello` is rejected.
+17. A registry signed by a revoked owner is rejected. A root rotation is accepted only when signed by the current root.
+18. The handshake timeout closes the connection.
+19. Per-channel `Seq` holds with both channels busy at once.
+20. Simultaneous `Term + 1` claims converge on one coordinator.
+21. A lease works correctly with a peer whose clock is skewed.
+22. A non-extractable private key cannot be exported where the platform supports it. Where it doesn't, the test is skipped with that reason stated.
+23. An overrunning inbound queue closes only that peer and leaves the others healthy.
 
 The harness follows SpawnDev.RTC's (PlaywrightMultiTest), so browser and desktop lanes run real connections.
 
