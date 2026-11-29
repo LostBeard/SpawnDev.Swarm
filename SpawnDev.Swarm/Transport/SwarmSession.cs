@@ -94,8 +94,13 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>How often this side sends a heartbeat. Zero disables heartbeats and the silence check.</summary>
         public TimeSpan HeartbeatInterval { get; init; } = TimeSpan.FromSeconds(1);
 
-        /// <summary>The session closes <see cref="SwarmCloseReason.PeerUnresponsive"/> after this many heartbeat intervals of silence.</summary>
-        public int MissedBeatsBeforeClose { get; init; } = 3;
+        /// <summary>
+        /// The session closes <see cref="SwarmCloseReason.PeerUnresponsive"/> after this many heartbeat intervals of silence. Default 6:
+        /// a BACKGROUND browser tab with a live session runs 1 s timers at ~2 s with gaps up to 3.4 s (measured, PMT
+        /// Bench.HiddenTabTimers, 2026-11-29), so 3 beats would drop healthy browser peers; 6 s is 1.77x the worst gap seen. Crash
+        /// detection is then ~6-7 s (ICE alone: ~17.5 s). A hive with only desktop peers can set 3 for ~4 s detection.
+        /// </summary>
+        public int MissedBeatsBeforeClose { get; init; } = 6;
 
         /// <summary>The clock for heartbeats and the silence check (monotonic timestamps only).</summary>
         public TimeProvider TimeProvider { get; init; } = TimeProvider.System;

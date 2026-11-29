@@ -154,9 +154,12 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             p.A.SuppressHeartbeat = true;
             p.A.Start(); p.B.Start();
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            var reason = await Within(p.B.Closed, 15000, "B to give up on the silent peer");
+            var limit = p.B.HeartbeatInterval * p.B.MissedBeatsBeforeClose;
+            var reason = await Within(p.B.Closed, (int)(limit.TotalMilliseconds + 12000), "B to give up on the silent peer");
             Expect(reason == SwarmCloseReason.PeerUnresponsive, $"expected PeerUnresponsive, got {reason} ({p.B.CloseDetail})");
-            Expect(sw.Elapsed > TimeSpan.FromSeconds(2.5) && sw.Elapsed < TimeSpan.FromSeconds(6), $"closed after {sw.ElapsedMilliseconds} ms; expected about 3 to 4 s (1 s beats, 3 missed)");
+            // Closes once silence passes the limit, checked once per beat: between the limit and the limit plus a beat and slack.
+            Expect(sw.Elapsed > limit - TimeSpan.FromMilliseconds(500) && sw.Elapsed < limit + p.B.HeartbeatInterval + TimeSpan.FromSeconds(2.5),
+                $"closed after {sw.ElapsedMilliseconds} ms; expected just over {limit.TotalMilliseconds:0} ms ({p.B.MissedBeatsBeforeClose} missed beats)");
         }
 
         /// <summary>An idle but healthy pair stays open well past the silence limit: the heartbeats alone keep it alive.</summary>
@@ -165,7 +168,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         {
             using var p = await ConnectSessionsAsync();
             p.A.Start(); p.B.Start();
-            await Task.Delay(TimeSpan.FromSeconds(6)); // twice the 3 s silence limit, with no application traffic
+            await Task.Delay(p.A.HeartbeatInterval * p.A.MissedBeatsBeforeClose * 2); // twice the silence limit, with no application traffic
             Expect(!p.A.Closed.IsCompleted && !p.B.Closed.IsCompleted,
                 $"an idle healthy pair closed: A {(p.A.Closed.IsCompleted ? p.A.Closed.Result : default)}, B {(p.B.Closed.IsCompleted ? p.B.Closed.Result : default)}");
         }
