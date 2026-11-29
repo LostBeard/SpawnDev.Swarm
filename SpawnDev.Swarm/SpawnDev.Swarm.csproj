@@ -4,7 +4,7 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>0.1.0-local.4</Version>
+		<Version>0.1.0-local.5</Version>
 		<PackageId>SpawnDev.Swarm</PackageId>
 		<Authors>LostBeard</Authors>
 		<Description>Membership, identity, authority and transport for a swarm of trusted devices on WebRTC. Browser and desktop .NET.</Description>
@@ -26,7 +26,7 @@
 		<ProjectReference Include="..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj" />
 	</ItemGroup>
 	<ItemGroup Condition="!Exists('$(MSBuildThisFileDirectory)..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj')">
-		<PackageReference Include="SpawnDev.RTC" Version="2.5.0-local.1" />
+		<PackageReference Include="SpawnDev.RTC" Version="2.5.0-local.2" />
 	</ItemGroup>
 
 </Project>

@@ -48,6 +48,8 @@ namespace SpawnDev.Swarm.Transport
         ConnectionLost,
         /// <summary>A registered handler threw. The session closes rather than silently stopping that channel's dispatch; see <see cref="SwarmSession.CloseDetail"/>.</summary>
         HandlerFailed,
+        /// <summary>The peer closed its session and said so; <see cref="SwarmSession.CloseDetail"/> carries its reason.</summary>
+        RemoteClosed,
     }
 
     /// <summary>
@@ -104,6 +106,9 @@ namespace SpawnDev.Swarm.Transport
         // Envelope types below 16 are reserved for the session itself.
         private const ushort TypeFragment = 1;
         private const ushort TypeCredit = 2;
+        // Goodbye: the sender closed its session; the body is its SwarmCloseReason (u16). Data channels cannot be relied on to
+        // carry a close: desktop SIPSorcery has no SCTP stream reset, so closing a channel there is local only.
+        private const ushort TypeClose = 3;
         // A peer granting more than this in total is malformed (it cannot have that many frames queued for us).
         private const long MaxCredit = 1 << 24;
 
@@ -301,6 +306,21 @@ namespace SpawnDev.Swarm.Transport
 
         private void Enqueue(SwarmChannelKind channel, byte[] message)
         {
+            if (message.Length >= 2 && BinaryPrimitives.ReadUInt16LittleEndian(message) == TypeClose)
+            {
+                ushort why;
+                try
+                {
+                    var r = new CanonicalReader(message, maxLength: 64);
+                    r.U16(); var id = r.Bytes(); var seq = r.U64(); var body = r.Bytes(); r.End();
+                    var b = new CanonicalReader(body, maxLength: 8); why = b.U16(); b.End();
+                    if (id.Length != 16 || seq != 0) throw new CanonicalFormatException("Bad close frame.");
+                }
+                catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); return; }
+                CloseDetail = $"peer closed: {(Enum.IsDefined(typeof(SwarmCloseReason), (int)why) ? ((SwarmCloseReason)why).ToString() : why.ToString())}";
+                Close(SwarmCloseReason.RemoteClosed);
+                return;
+            }
             if (message.Length >= 2 && BinaryPrimitives.ReadUInt16LittleEndian(message) == TypeCredit)
             {
                 uint grant;
@@ -408,6 +428,15 @@ namespace SpawnDev.Swarm.Transport
         {
             if (!_closed.TrySetResult(reason)) return;
             _pc.OnConnectionStateChange -= OnConnectionState;
+            // Tell the peer, unless it already knows or cannot hear: its own goodbye, a dead connection, or a closed channel.
+            if (reason is not (SwarmCloseReason.RemoteClosed or SwarmCloseReason.ConnectionLost or SwarmCloseReason.ChannelClosed))
+            {
+                var bye = new CanonicalWriter().U16(TypeClose).Bytes(new byte[16]).U64(0).Bytes(new CanonicalWriter().U16((ushort)reason).ToArray()).ToArray();
+                lock (_wireLocks[0])
+                {
+                    try { if (_channels[0].ReadyState == "open") _channels[0].Send(bye); } catch { }
+                }
+            }
             foreach (var inbox in _inboxes) inbox?.Writer.TryComplete();
             // Wake a sender waiting for credit (it sees the close).
             foreach (var s in _creditSignal) s.TrySetResult();

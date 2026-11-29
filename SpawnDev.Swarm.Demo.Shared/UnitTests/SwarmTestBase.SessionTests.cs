@@ -169,6 +169,25 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             Expect(threw, "sending on a closed session did not fail");
         }
 
+        /// <summary>
+        /// A closes its session (its peer connection stays up): B's session closes within 5 s with RemoteClosed and A's
+        /// reason. Closing a data channel is local only on desktop (no SCTP stream reset), so this is the session's goodbye
+        /// frame at work (Data, 2026-11-29).
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_LocalClose_PeerSeesRemoteClosed()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.A.Register(100, SwarmRole.Worker, _ => Task.CompletedTask);
+            p.B.Register(100, SwarmRole.Worker, _ => Task.CompletedTask);
+            p.A.Start(); p.B.Start();
+            await p.A.SendAsync(100, new byte[] { 1 });
+            p.A.Close();
+            var reason = await Within(p.B.Closed, 5000, "B to learn A closed");
+            Expect(reason == SwarmCloseReason.RemoteClosed, $"expected RemoteClosed, got {reason}");
+            Expect(p.B.CloseDetail?.Contains("Local") == true, $"B's CloseDetail lacks A's reason: {p.B.CloseDetail}");
+        }
+
         /// <summary>A handler that throws closes the session with HandlerFailed and the exception in CloseDetail, instead of silently stopping dispatch.</summary>
         [TestMethod(Timeout = 60_000)]
         public async Task Session_HandlerThrows_ClosesSession()
@@ -180,6 +199,9 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var reason = await Within(p.B.Closed, 10000, "B to close");
             Expect(reason == SwarmCloseReason.HandlerFailed, $"expected HandlerFailed, got {reason}");
             Expect(p.B.CloseDetail?.Contains("bad input from test") == true, $"CloseDetail does not carry the exception: {p.B.CloseDetail}");
+            // The sender learns why (B's goodbye), not just that the channels went away.
+            var aReason = await Within(p.A.Closed, 5000, "A to learn B closed");
+            Expect(aReason == SwarmCloseReason.RemoteClosed && p.A.CloseDetail?.Contains("HandlerFailed") == true, $"A: expected RemoteClosed (HandlerFailed), got {aReason} ({p.A.CloseDetail})");
         }
 
         /// <summary>Messages sent before the receiving side starts its session are delivered, in order, once it starts.</summary>
