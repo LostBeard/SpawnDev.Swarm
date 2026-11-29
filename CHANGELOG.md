@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.2.0 (unreleased; on the local feed as 0.2.0-local.2)
+## 0.2.0 (2026-11-29)
+
+Gate on GATEGAMER: 152 of 152 (75 browser, 75 desktop, 2 build). Data's Hive request-failover gate on 0.2.0-local.2: 20/20 on two
+runs; a serving peer killed mid-stream was detected in 6.0 / 6.6 s and the caller's one stream matched the direct greedy text.
 
 **Breaking: does not interoperate with 0.1.0.** The handshake version is now 2, because 0.1.0 treats a heartbeat frame as a Seq
 violation. 0.1.0 and 0.2.0 peers refuse each other at the handshake (`VersionTooOld`): every member of a hive upgrades together.
