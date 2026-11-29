@@ -4,10 +4,11 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>0.1.0-local.5</Version>
+		<Version>0.1.0</Version>
 		<PackageId>SpawnDev.Swarm</PackageId>
 		<Authors>LostBeard</Authors>
 		<Description>Membership, identity, authority and transport for a swarm of trusted devices on WebRTC. Browser and desktop .NET.</Description>
+		<PackageReleaseNotes>v0.1.0 - First release. Owner-signed registry with root rotation; a handshake bound to the verified DTLS fingerprints; authenticated sessions (per-channel Seq, fragmentation, one authorization gate, revocation close, credit flow control, goodbye); QR pairing with a commit-before-reveal 6-digit code; SwarmConnector over a WebTorrent tracker; term-and-lease coordinator (SwarmCoordinator). Browser and desktop .NET.</PackageReleaseNotes>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Swarm</RepositoryUrl>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
@@ -23,15 +24,15 @@
 		<InternalsVisibleTo Include="SpawnDev.Swarm.Demo.Shared" />
 	</ItemGroup>
 
-	<!-- SpawnDev.RTC: the handshake binds to IRTCPeerConnection.GetDtlsFingerprintsAsync (RTC 7f51be8, unreleased).
+	<!-- SpawnDev.RTC: the handshake binds to IRTCPeerConnection.GetDtlsFingerprintsAsync (SpawnDev.RTC 2.5.0).
 	     Same conditional pattern SpawnDev.RTC uses for its SIPSorcery fork:
 	       * The RTC repo checked out beside this one (Projects\SpawnDev.RTC\SpawnDev.RTC): ProjectReference.
-	       * Otherwise: the package, which needs SpawnDev.RTC 2.5.0 (the first release with the fingerprint API). -->
+	       * Otherwise: the package, SpawnDev.RTC 2.5.0 (the first release with the fingerprint API and tracker socket options). -->
 	<ItemGroup Condition="Exists('$(MSBuildThisFileDirectory)..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj')">
 		<ProjectReference Include="..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj" />
 	</ItemGroup>
 	<ItemGroup Condition="!Exists('$(MSBuildThisFileDirectory)..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj')">
-		<PackageReference Include="SpawnDev.RTC" Version="2.5.0-local.2" />
+		<PackageReference Include="SpawnDev.RTC" Version="2.5.0" />
 	</ItemGroup>
 
 </Project>
