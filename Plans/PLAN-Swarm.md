@@ -2,7 +2,9 @@
 
 **Authors:** TJ (Captain) + Seven. **Security review:** Data (required before anything builds on the handshake).
 **Date:** 2026-11-29
-**Status:** Spec reviewed by Data (2026-11-29). Built so far: canonical bytes, keys, verified registry and root rotation (093faff); the handshake over real RTC on both lanes (77d6c4a); the authenticated session: envelopes, per-channel Seq, fragmentation, the authorization gate with per-message role re-read, revocation close, bounded queues, backpressure, per-channel dispatch (this commit). Next: pairing (commit-before-reveal SAS), relayed-message signatures + seen-id window, term-and-lease.
+**Status (2026-11-29, Seven):** 0.1.0-local.5 on the local feed (S:\users\SpawnDevPackages), 100/100 browser + desktop. Built and red-checked: canonical bytes, keys, verified registry and root rotation (093faff); handshake over real RTC (77d6c4a); authenticated session with per-channel Seq, fragmentation, role gate, revocation close (e74f3da); SwarmConnector over a WebTorrent tracker (5b8fe89); QR pairing with commit-before-reveal 6-digit code (3db2d91); close on lost peer and throwing handler (1ee0f35); per-channel credit flow control (f838045); goodbye frame (8457625). Data's Hive M1 (SpawnDev.AI) passes end to end on it: browser tab + desktop host, 14/14.
+
+**Handoff:** Seven is moving from TJ's laptop PIGEON (Windows networking faults: S:-path sockets, browser<->desktop ICE) to Aubs' desktop (RTX 2060 12 GB). Next: (1) run the full RTC (65579d3) and Swarm gates there, incl. RTC Signaling.CrossPlatform_BrowserDesktop, which only fails on PIGEON; (2) with TJ's sign-off, release to nuget.org in order: SpawnDev.SIPSorcery 10.0.12, SpawnDev.RTC + RTC.Server 2.5.0, SpawnDev.Swarm 0.1.0, then Data's SpawnDev.AI; (3) build the term-and-lease coordinator (below), which Data's failover needs; then relayed-message signatures + seen-id window.
 **Context:** `SpawnDev.Hive/Plans/PLAN-Hive.md` (github.com/LostBeard/SpawnDev.Hive). Swarm is the layer under both SpawnDev.Hive and SpawnDev.ILGPU.P2P, and it depends on neither.
 
 ---
