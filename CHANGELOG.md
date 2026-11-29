@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.0 (unreleased; on the local feed as 0.2.0-local.2)
+
+**Breaking: does not interoperate with 0.1.0.** The handshake version is now 2, because 0.1.0 treats a heartbeat frame as a Seq
+violation. 0.1.0 and 0.2.0 peers refuse each other at the handshake (`VersionTooOld`): every member of a hive upgrades together.
+
+- **Session heartbeat.** Every session sends a heartbeat on swarm-ctl every `HeartbeatInterval` (1 s); any frame from the peer, on
+  either channel, counts as a sign of life; silence for `MissedBeatsBeforeClose` (6) intervals closes the session
+  `PeerUnresponsive`. A crashed desktop peer is detected in ~6 s (measured, peer process killed) instead of ICE's ~17.5 s. The
+  default of 6 comes from a measured background Chrome tab with a live session (1 s timers ran at ~2 s, gaps up to 3.4 s); a
+  desktop-only hive can set 3 for ~4 s.
+- **Relaying for a partial mesh** (`SwarmRelayer`, `SwarmRelayEnvelope`, service type 17): origin-signed relays, per-origin rate cap,
+  seen window (`W >= S`), skew window, flooding with `MaxHops`; a bad signature closes the forwarder's session, an unknown origin is
+  dropped and starts a bounded registry sync (`RegistrySync`, type 18). Reviewed by Data.
+- **Leases through relays** (`SwarmCoordinator.UseRelay`): a relayed lease is timed as already `AgeMs + Hops x hopMargin` old and gets
+  one renewal period of "renewal pending"; configurations breaking the L/3 bound are refused.
+- **One role table for Swarm's service types** (`SwarmServiceTypes`); a service type without a row cannot be registered.
+- **A failed handshake or pairing closes the whole peer connection** (after the Reject has left), not only swarm-ctl, which on
+  desktop never reached the peer.
+- On SpawnDev.SpawnJS.Cryptography 2.1.5 (non-extractable keys refuse export on desktop too). The package carries its README.
+
 ## 0.1.0 (2026-11-29)
 
 First release. Membership, identity, authority and transport for a swarm of trusted devices on WebRTC, browser and desktop .NET.
