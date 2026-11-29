@@ -165,7 +165,16 @@ Envelope { Type (u16), MsgId (16 random bytes), Seq (u64 per CHANNEL, strictly i
 - **Coordinator state** (the Hive planner's) is soft state, rebuilt from fresh adverts after every takeover. Nothing needs durable consensus.
 - **Built (Seven, 2026-11-29): `SwarmCoordinator` / `SwarmLease`.** Details the plan did not fix: the lease carries a `Renewal` counter that strictly increases within a term, so a replayed renewal cannot keep a dead coordinator alive; members claim in rank order after expiry (rank position k waits k x `ClaimStagger`, default L/2), so a top-ranked member that looks online but stopped renewing cannot stall the hive; a member that just started listens for one L before its first claim; a verified registry that revokes or demotes the coordinator ends its lease at once. Lease type 16; envelope types 16-255 are reserved for Swarm services, applications use 256 and up (`SwarmSession.FirstApplicationType`). v1 carries leases on direct links only (full mesh through the hive room); relaying waits for the seen-id window. Tests 10, 20, 21 plus revocation, owner override and forged leases, both lanes. Test 21 (skew) can only fail if an absolute time crosses the wire, so it guards against that design rather than having a red check.
 
-## Relaying (Seven 2026-11-29; reviewed by Data 2026-11-29, fixes a-c below folded in; not built yet)
+## Relaying (Seven 2026-11-29; reviewed by Data 2026-11-29, fixes a-c below folded in; BUILT)
+
+**Built (Seven, 2026-11-29):** `SwarmRelayer`, `SwarmRelayEnvelope` (service type 17; the hive id is in the signed bytes),
+`RegistrySync` (type 18: seq offer / verified push, rate-limited per neighbour), `SwarmCoordinator.UseRelay(relayer, hopMargin,
+maxExpectedAge)`. Details beyond the text below: authorization (origin member + inner role) runs BEFORE a relay is recorded as seen,
+so a copy arriving after a registry sync is still delivered; with no local handler a service inner type still takes its role from
+`SwarmServiceTypes`, so a Worker's lease is never forwarded; a bad LEASE inside a valid relay is refused, never thrown (the throw would
+close the innocent forwarder). Every member that relays must attach a relayer to every session. Tests (both lanes, each red-checked):
+line, loop, bad signature, registry skew + sync, outside skew, W < S, rate cap, worker-origin lease, the L/3 config bound, and a
+relayed lease through a forwarder slower than configured (without the grace the hive flapped to term 4 while A was alive).
 
 Needed when the mesh is not full (a member cannot reach every other one directly). Leases today travel on direct links only.
 

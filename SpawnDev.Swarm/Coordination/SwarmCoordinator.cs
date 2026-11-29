@@ -1,6 +1,7 @@
 using SpawnDev.Swarm.Canonical;
 using SpawnDev.Swarm.Identity;
 using SpawnDev.Swarm.Registry;
+using SpawnDev.Swarm.Relay;
 using SpawnDev.Swarm.Transport;
 using SpawnDev.SpawnJS.Cryptography;
 
@@ -57,8 +58,9 @@ namespace SpawnDev.Swarm.Coordination
     /// </list>
     /// <para>Every member of a hive must attach a coordinator to every session (or none may): a session without the lease
     /// handler closes with <see cref="SwarmCloseReason.UnknownType"/> on the first lease.</para>
-    /// <para>v1 carries leases on direct links only, so it assumes a full mesh (every member connects to every other through
-    /// the hive's tracker room). Relaying, with a seen-id window, comes later; the lease is already signed so it can be relayed.</para>
+    /// <para>Without <see cref="UseRelay"/> leases travel on direct links only, which assumes a full mesh. With it they travel as
+    /// relays (<see cref="SwarmRelayer"/>), so a partial mesh works: a relayed lease is timed as already AgeMs + Hops x HopMargin old,
+    /// and when it runs out the member waits one more renewal period ("renewal pending") before it may claim (Data's review b).</para>
     /// </summary>
     public sealed class SwarmCoordinator : IDisposable
     {
@@ -87,6 +89,10 @@ namespace SpawnDev.Swarm.Coordination
         private ulong _highestTerm;
         private long _startedAt;
         private long _lastRenewAt;
+        // A relayed lease's grace: one renewal period of "renewal pending" before it counts as lost (0 for a direct lease).
+        private long _currentGraceMs;
+        private SwarmRelayer? _relayer;
+        private long _hopMarginMs;
 
         /// <summary>How long a lease this member issues lasts. Renewed every third of this.</summary>
         public TimeSpan LeaseDuration { get; }
@@ -146,7 +152,29 @@ namespace SpawnDev.Swarm.Coordination
 
         // Called under lock(_sessions).
         private bool IsValid(long now) =>
-            _current != null && !_currentVoid && _time.GetElapsedTime(_currentAt, now) < TimeSpan.FromMilliseconds(_current.DurationMs);
+            _current != null && !_currentVoid && _time.GetElapsedTime(_currentAt, now) < TimeSpan.FromMilliseconds(_current.DurationMs + _currentGraceMs);
+
+        /// <summary>
+        /// Sends and receives leases as relays, for a partial mesh. Call before <see cref="Start"/>. Refuses a configuration where
+        /// <c>MaxHops x hopMargin + maxExpectedAge</c> reaches a third of the lease (the renewal period): a relayed lease could then
+        /// arrive already expired or lapse before the next renewal reaches the far end, and members would elect a new coordinator
+        /// while the real one is alive (Data's review b).
+        /// </summary>
+        /// <param name="relayer">The relayer attached to the same sessions.</param>
+        /// <param name="hopMargin">Time charged to a lease per hop on top of its measured age.</param>
+        /// <param name="maxExpectedAge">The most holding time (AgeMs) a relayed lease is expected to collect end to end.</param>
+        public void UseRelay(SwarmRelayer relayer, TimeSpan hopMargin, TimeSpan maxExpectedAge)
+        {
+            if (_loop != null) throw new InvalidOperationException("Call UseRelay before Start.");
+            if (_relayer != null) throw new InvalidOperationException("UseRelay was already called.");
+            if (hopMargin < TimeSpan.Zero || maxExpectedAge < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(hopMargin));
+            var worst = hopMargin * relayer.Options.MaxHops + maxExpectedAge;
+            if (worst >= LeaseDuration / 3)
+                throw new ArgumentException($"MaxHops ({relayer.Options.MaxHops}) x hopMargin ({hopMargin.TotalMilliseconds:0} ms) + maxExpectedAge ({maxExpectedAge.TotalMilliseconds:0} ms) = {worst.TotalMilliseconds:0} ms must be below a third of the lease ({(LeaseDuration / 3).TotalMilliseconds:0} ms).");
+            _relayer = relayer;
+            _hopMarginMs = (long)hopMargin.TotalMilliseconds;
+            relayer.RegisterService(LeaseType, OnRelayedLeaseAsync);
+        }
 
         /// <summary>
         /// Adds a session: registers the lease handler (call before <see cref="SwarmSession.Start"/>), counts the peer as
@@ -221,18 +249,31 @@ namespace SpawnDev.Swarm.Coordination
                 // An authenticated peer that sends a malformed lease is broken or hostile: the handler's throw closes its session.
                 throw new InvalidDataException("malformed lease");
             }
-            var decision = await EvaluateAsync(from, lease);
+            var decision = await EvaluateAsync(lease, from.PeerDevicePublicKey, 0, false);
             if (decision == LeaseDecision.Accepted) return;
             OnRejected?.Invoke(decision, lease);
             // A wrong hive or a bad signature on the direct link is never a race: close the session (HandlerFailed).
             if (decision is LeaseDecision.WrongHive or LeaseDecision.BadSignature) throw new InvalidDataException($"lease refused: {decision}");
         }
 
-        private async Task<LeaseDecision> EvaluateAsync(SwarmSession from, SwarmLease lease)
+        // A lease inside a relay. The relay's origin signature already verified; anything wrong with the LEASE is the origin's
+        // fault, not the forwarding neighbour's, so it is refused and never thrown (a throw here would close the forwarder's session).
+        private async Task OnRelayedLeaseAsync(SwarmRelayed r)
+        {
+            SwarmLease lease;
+            try { lease = SwarmLease.FromWire(r.Payload); }
+            catch (CanonicalFormatException) { OnRejected?.Invoke(LeaseDecision.Malformed, null); return; }
+            var ageMs = (long)r.AgeMs + (long)r.Hops * _hopMarginMs;
+            var decision = await EvaluateAsync(lease, r.Origin, ageMs, r.Hops > 0);
+            if (decision != LeaseDecision.Accepted) OnRejected?.Invoke(decision, lease);
+        }
+
+        // sender: who signed the transport (the direct peer, or the relay's origin). ageMs: how old the lease already is on arrival.
+        private async Task<LeaseDecision> EvaluateAsync(SwarmLease lease, byte[] sender, long ageMs, bool relayed)
         {
             if (!lease.HiveId.AsSpan().SequenceEqual(_verifier.HiveId)) return LeaseDecision.WrongHive;
             if (lease.DurationMs > MaxLeaseDuration.TotalMilliseconds) return LeaseDecision.DurationTooLong;
-            if (!lease.IsOverride && !lease.Coordinator.AsSpan().SequenceEqual(from.PeerDevicePublicKey)) return LeaseDecision.NotFromCoordinator;
+            if (!lease.IsOverride && !lease.Coordinator.AsSpan().SequenceEqual(sender)) return LeaseDecision.NotFromCoordinator;
             if (lease.IsOverride && !IsOwnerKey(lease.Signer)) return LeaseDecision.SignerNotOwner;
             if (!IsEligible(lease.Coordinator)) return LeaseDecision.CoordinatorNotEligible;
             // The signature is checked over the bytes WE re-encode.
@@ -247,7 +288,7 @@ namespace SpawnDev.Swarm.Coordination
                 {
                     if (!IsNewer(lease)) return LeaseDecision.Stale;
                 }
-                Adopt(lease, out change);
+                Adopt(lease, out change, ageMs, relayed);
                 // An override naming this device: take it up at once under our own key.
                 renewNow = lease.IsOverride && IsMe(lease.Coordinator);
             }
@@ -276,13 +317,15 @@ namespace SpawnDev.Swarm.Coordination
         }
 
         // Called under _gate.
-        private void Adopt(SwarmLease lease, out SwarmLeaseChange? change)
+        private void Adopt(SwarmLease lease, out SwarmLeaseChange? change, long ageMs = 0, bool relayed = false)
         {
             lock (_sessions)
             {
                 var changed = _current == null || _currentVoid || _current.Term != lease.Term || !_current.Coordinator.AsSpan().SequenceEqual(lease.Coordinator) || !IsValid(Now);
                 _current = lease;
-                _currentAt = Now;
+                // Timed from when it was ISSUED as best this member can tell: receipt minus its age through the relays.
+                _currentAt = Now - Math.Max(0, ageMs) * _time.TimestampFrequency / 1000;
+                _currentGraceMs = relayed ? lease.DurationMs / 3 : 0;
                 _currentVoid = false;
                 if (lease.Term > _highestTerm) _highestTerm = lease.Term;
                 change = changed ? new SwarmLeaseChange(lease.Term, (byte[])lease.Coordinator.Clone(), IsMe(lease.Coordinator)) : null;
@@ -318,7 +361,7 @@ namespace SpawnDev.Swarm.Coordination
                     TimeSpan expiredFor;
                     if (_current == null) expiredFor = Since(_startedAt) - LeaseDuration; // a member that just started listens for one lease duration first
                     else if (_currentVoid) expiredFor = Since(_voidedAt);                 // ended by the registry: over since then
-                    else expiredFor = Since(_currentAt) - TimeSpan.FromMilliseconds(_current.DurationMs);
+                    else expiredFor = Since(_currentAt) - TimeSpan.FromMilliseconds(_current.DurationMs + _currentGraceMs);
                     if (expiredFor >= ClaimStagger * RankPosition()) claim = true;
                 }
             }
@@ -373,6 +416,7 @@ namespace SpawnDev.Swarm.Coordination
                     if (!ReferenceEquals(_current, cur) || _currentVoid) return null; // superseded while signing
                     _current = next;
                     _currentAt = Now;
+                    _currentGraceMs = 0;
                     _lastRenewAt = Now;
                 }
                 return next;
@@ -395,6 +439,12 @@ namespace SpawnDev.Swarm.Coordination
 
         private async Task BroadcastAsync(SwarmLease lease)
         {
+            if (_relayer != null)
+            {
+                // Relayed: every member reaches every other through the flood, with the age and hops it took.
+                try { await _relayer.PublishAsync(LeaseType, lease.ToWire()); } catch (InvalidOperationException) { }
+                return;
+            }
             SwarmSession[] targets;
             lock (_sessions) targets = _sessions.Where(s => !s.Closed.IsCompleted).ToArray();
             var wire = lease.ToWire();

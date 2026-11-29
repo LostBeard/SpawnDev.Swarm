@@ -20,6 +20,8 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             public required SwarmKey Key { get; init; }
             public required RegistryVerifier Verifier { get; init; }
             public required SwarmCoordinator Coordinator { get; set; }
+            /// <summary>When set, attached to every session LinkAsync makes (before the coordinator).</summary>
+            public SpawnDev.Swarm.Relay.SwarmRelayer? Relayer { get; set; }
             public List<SwarmSession> Sessions { get; } = new();
             public List<IRTCPeerConnection> Pcs { get; } = new();
             public List<SwarmLeaseChange> Changes { get; } = new();
@@ -101,6 +103,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var sa = new SwarmSession(b.Key.PublicKey, a.Verifier, l.CtlA, l.BulkA);
             var sb = new SwarmSession(a.Key.PublicKey, b.Verifier, l.CtlB, l.BulkB);
             a.Sessions.Add(sa); b.Sessions.Add(sb);
+            a.Relayer?.Attach(sa); b.Relayer?.Attach(sb);
             a.Coordinator.Attach(sa); b.Coordinator.Attach(sb);
             sa.Start(); sb.Start();
         }

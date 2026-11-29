@@ -35,6 +35,8 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var expected = new Dictionary<ushort, SwarmRole>
             {
                 [SwarmServiceTypes.Lease] = SwarmRole.Coordinator,
+                [SwarmServiceTypes.Relay] = SwarmRole.Worker,          // forwarding; the ORIGIN is checked per inner type
+                [SwarmServiceTypes.RegistrySync] = SwarmRole.Worker,   // pushes are verified like any registry
             };
             foreach (var (name, type) in constants)
                 Expect(expected.TryGetValue(type, out var want) && SwarmServiceTypes.MinimumRole[type] == want,
