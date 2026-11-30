@@ -56,7 +56,9 @@ namespace SpawnDev.Swarm.Identity
         /// <summary>
         /// Exports the private key as PKCS#8, so a device can keep one identity across runs (store it as a secret; anyone holding it
         /// is that device). Only a key generated or imported with <c>extractable: true</c> can be exported; the platform refuses
-        /// otherwise. Pair it with <see cref="PublicKey"/> and restore with <see cref="FromPrivateKeyAsync"/>.
+        /// otherwise. Pair it with <see cref="PublicKey"/> and restore with <see cref="FromPrivateKeyAsync"/>. Meant for desktop: in a browser
+        /// it needs an extractable key, which gives up WebCrypto's protection of the private key (PLAN-Swarm open item 2c tracks a per-platform
+        /// save/load that keeps browser keys non-extractable).
         /// </summary>
         public Task<byte[]> ExportPrivateKeyAsync()
         {
