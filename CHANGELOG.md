@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Heartbeat echo.** A session answers each heartbeat it receives at once with a marked heartbeat, and never answers a marked
+  one. A background browser tab throttles its timers (1 s timer: worst gap 2.97 s over 10 hidden minutes, a dedicated Worker's
+  timer 2.81 s) but still handles network events promptly (worst gap between its answers to the peer's pings 2.07 s, round trip
+  25 ms median; PMT `Bench.HiddenTabTimers` with `PMT_BENCH=1`, one machine, Chrome 158). Wire-compatible: 0.2.0 / 0.2.1 check
+  only a heartbeat id's length, so they take an echo as an ordinary heartbeat and never send one. The default stays 6 beats
+  while non-echoing peers may be present. Test `Session_TimerStarvedPeer_EchoesKeepOpen`.
+
+- **`SwarmConnector.HeartbeatInterval` and `SwarmConnector.MissedBeatsBeforeClose`**, passed to every session the connector
+  creates. The session's settings are init-only and the connector creates the sessions, so a connector user could not change
+  them: "a desktop-only hive sets 3 beats" was not possible. Test `Connector_HeartbeatSettings_ReachSessions`.
+
 ## 0.2.1 (2026-11-29)
 
 On SpawnDev.RTC 2.5.2. Interoperates with 0.2.0 (same handshake version).

@@ -54,6 +54,42 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             }
         }
 
+        /// <summary>
+        /// The connector's heartbeat settings reach the sessions it creates, and they work: B's peer A goes silent (A's heartbeats
+        /// suppressed) and B, set to 3 beats of 400 ms, closes PeerUnresponsive in about 1.2 s, not the default 6 s. Before the
+        /// connector had these settings, a connector user (every real app) could not change them from the defaults.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Connector_HeartbeatSettings_ReachSessions()
+        {
+            var s = await NewSwarmAsync();
+            var a = await SwarmKey.GenerateAsync(Crypto);
+            var b = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await RegistryAsync(s, 1, new[] { Member(a.PublicKey), Member(b.PublicKey) });
+            var aSession = new TaskCompletionSource<SwarmSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var bSession = new TaskCompletionSource<SwarmSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var ca = new SwarmConnector(Crypto, a, await PairedVerifierAsync(s, reg), TrackerUrl)
+            {
+                ConfigureSocket = TrackerSocketOptions,
+                OnSession = ses => { ses.SuppressHeartbeat = true; ses.Start(); aSession.TrySetResult(ses); return Task.CompletedTask; },
+            };
+            await using var cb = new SwarmConnector(Crypto, b, await PairedVerifierAsync(s, reg), TrackerUrl)
+            {
+                ConfigureSocket = TrackerSocketOptions,
+                HeartbeatInterval = TimeSpan.FromMilliseconds(400),
+                MissedBeatsBeforeClose = 3,
+                OnSession = ses => { ses.Start(); bSession.TrySetResult(ses); return Task.CompletedTask; },
+            };
+            await ca.StartAsync();
+            await cb.StartAsync();
+            await Within(aSession.Task, 45000, "A's session");
+            var sb = await Within(bSession.Task, 45000, "B's session");
+            Expect(sb.HeartbeatInterval == TimeSpan.FromMilliseconds(400) && sb.MissedBeatsBeforeClose == 3,
+                $"B's session has interval {sb.HeartbeatInterval.TotalMilliseconds} ms, {sb.MissedBeatsBeforeClose} beats; the connector set 400 ms, 3");
+            var reason = await Within(sb.Closed, 5000, "B closing its silent peer (3 x 400 ms; the default would take 6 s)");
+            Expect(reason == SwarmCloseReason.PeerUnresponsive, $"B closed {reason} {sb.CloseDetail}, expected PeerUnresponsive");
+        }
+
         /// <summary>Two enrolled devices meet through the tracker; each gets one authenticated session for the other, and a message crosses.</summary>
         [TestMethod(Timeout = 90_000)]
         public async Task Connector_TwoDevices_GetSessions()

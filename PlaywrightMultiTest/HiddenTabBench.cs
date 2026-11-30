@@ -46,6 +46,9 @@ namespace PlaywrightMultiTest
 
             var clock = Stopwatch.StartNew();
             var arrivals = new List<(double At, uint Seq, string Phase)>();
+            // Ticks driven by a dedicated Worker's setInterval in the tab (Data's idea: Worker timers may escape page throttling).
+            var workerTicks = new List<(double At, uint Seq, string Phase)>();
+            string? visibleAgainState = null;
             // Ping-pong: the desktop pings every second; the tab answers from its message handler (a network event, not a timer).
             var pingSent = new Dictionary<uint, double>();
             var pongs = new List<(double At, double RttMs, string Phase)>();
@@ -60,6 +63,7 @@ namespace PlaywrightMultiTest
                 OnSession = s =>
                 {
                     s.Register(0x300, SwarmRole.Worker, m => { lock (arrivals) arrivals.Add((clock.Elapsed.TotalMilliseconds, BitConverter.ToUInt32(m.Payload, 0), phase)); return Task.CompletedTask; });
+                    s.Register(0x303, SwarmRole.Worker, m => { lock (workerTicks) workerTicks.Add((clock.Elapsed.TotalMilliseconds, BitConverter.ToUInt32(m.Payload, 0), phase)); return Task.CompletedTask; });
                     s.Register(0x302, SwarmRole.Worker, m =>
                     {
                         var now = clock.Elapsed.TotalMilliseconds; var seq = BitConverter.ToUInt32(m.Payload, 0);
@@ -111,7 +115,10 @@ namespace PlaywrightMultiTest
                 await Task.Delay(visible);
                 // Background it the way a user does: a new tab in front of it.
                 phase = "hidden";
-                (await http.SendAsync(new HttpRequestMessage(HttpMethod.Put, "json/new?about:blank"))).EnsureSuccessStatusCode();
+                var newTab = await http.SendAsync(new HttpRequestMessage(HttpMethod.Put, "json/new?about:blank"));
+                newTab.EnsureSuccessStatusCode();
+                string blankId;
+                using (var nt = JsonDocument.Parse(await newTab.Content.ReadAsStringAsync())) blankId = nt.RootElement.GetProperty("id").GetString()!;
                 await Task.Delay(1000);
                 var v1 = await VisibilityAsync(bench.Ws);
                 if (v1 != "hidden") throw new Exception($"the bench tab is '{v1}' behind a new tab, not hidden: the measurement would be invalid");
@@ -120,10 +127,14 @@ namespace PlaywrightMultiTest
                 var v2 = await VisibilityAsync(bench.Ws);
                 if (v2 != "hidden") throw new Exception($"the bench tab became '{v2}' during the background phase: the measurement is invalid");
 
+                // Visible again: json/activate alone left the page 'hidden' (2026-11-29 run), so close the tab in front, then
+                // activate the bench tab, and record what the page reports (the phase is only valid when it says 'visible').
                 phase = "visible-again";
+                (await http.GetAsync($"json/close/{blankId}")).EnsureSuccessStatusCode();
                 (await http.GetAsync($"json/activate/{bench.Id}")).EnsureSuccessStatusCode();
                 await Task.Delay(1000);
-                ProjectRunner.LogStatus($"[Bench.HiddenTab] after activate: {await VisibilityAsync(bench.Ws)}");
+                visibleAgainState = await VisibilityAsync(bench.Ws);
+                ProjectRunner.LogStatus($"[Bench.HiddenTab] after closing the front tab: {visibleAgainState}");
                 await Task.Delay(visibleAgain);
                 stopPings.Cancel();
             }
@@ -144,6 +155,11 @@ namespace PlaywrightMultiTest
             lock (pongs) { pp = pongs.ToList(); pingSentCount = pingSent.Count; }
             object PongSumm(string ph, Func<(double At, double RttMs, string Phase), double> f) => Summ(pp.Where(x => x.Phase == ph).Select(f));
             IEnumerable<double> PongGaps(string ph) { var x = pp.Where(y => y.Phase == ph).ToList(); return x.Zip(x.Skip(1), (u, v) => v.At - u.At); }
+            List<(double At, uint Seq, string Phase)> w;
+            lock (workerTicks) w = workerTicks.ToList();
+            var wg = w.Zip(w.Skip(1), (x, y) => (Gap: y.At - x.At, y.Phase, y.At)).ToList();
+            var wgHidden = wg.Where(g => g.Phase == "hidden").ToList();
+            IEnumerable<double> WorkerGaps(string ph) => wg.Where(g => g.Phase == ph).Select(g => g.Gap);
             object Summ(IEnumerable<double> g) { var s = g.OrderBy(x => x).ToArray(); return s.Length == 0 ? new { n = 0 } : new { n = s.Length, median = Math.Round(s[s.Length / 2]), p95 = Math.Round(s[Math.Min(s.Length - 1, (int)(s.Length * 0.95))]), max = Math.Round(s[^1]) }; }
             var report = new
             {
@@ -153,6 +169,13 @@ namespace PlaywrightMultiTest
                     .Select(g => new { minute = g.Key, ticks = g.Count(), maxGapMs = Math.Round(g.Max(x => x.Gap)) }).ToList(),
                 visibleAgain = Summ(gaps.Where(g => g.Phase == "visible-again").Select(g => g.Gap)),
                 ticks = a.Count,
+                workerVisible = Summ(WorkerGaps("visible")),
+                workerHidden = Summ(WorkerGaps("hidden")),
+                workerHiddenByMinute = wgHidden.GroupBy(g => (int)((g.At - hiddenStart) / 60000)).OrderBy(g => g.Key)
+                    .Select(g => new { minute = g.Key, ticks = g.Count(), maxGapMs = Math.Round(g.Max(x => x.Gap)) }).ToList(),
+                workerVisibleAgain = Summ(WorkerGaps("visible-again")),
+                workerTicks = w.Count,
+                visibleAgainState,
                 pongRttVisible = PongSumm("visible", p => p.RttMs),
                 pongRttHidden = PongSumm("hidden", p => p.RttMs),
                 pongGapHidden = Summ(PongGaps("hidden")),

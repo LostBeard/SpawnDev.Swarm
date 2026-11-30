@@ -99,14 +99,30 @@ namespace SpawnDev.Swarm.Transport
         /// a BACKGROUND browser tab with a live session runs 1 s timers at ~2 s with gaps up to 3.4 s (measured, PMT
         /// Bench.HiddenTabTimers, 2026-11-29), so 3 beats would drop healthy browser peers; 6 s is 1.77x the worst gap seen. Crash
         /// detection is then ~6-7 s (ICE alone: ~17.5 s). A hive with only desktop peers can set 3 for ~4 s detection.
+        /// <para>Since 0.2.2 a session also answers each received heartbeat at once (an echo, from the receive event, not a timer),
+        /// so a background tab that is 0.2.2 or later keeps showing life even while its own timers are throttled (worst gap
+        /// between answers 2.07 s, measured 2026-11-30). The default stays 6 while 0.2.0 / 0.2.1 peers, which do not echo, may be in
+        /// the hive.</para>
         /// </summary>
         public int MissedBeatsBeforeClose { get; init; } = 6;
 
         /// <summary>The clock for heartbeats and the silence check (monotonic timestamps only).</summary>
         public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 
-        // Test hook: stop sending heartbeats (a peer that is alive at the transport level but has gone silent).
+        // Test hook: stop sending heartbeats AND echoes (a peer that is alive at the transport level but has gone silent).
         internal bool SuppressHeartbeat { get; set; }
+
+        // Test hook: stop only the TIMER-driven heartbeats; echoes still go out (a background browser tab whose timers are
+        // throttled while its network events still run).
+        internal bool SuppressHeartbeatTimer { get; set; }
+
+        // Heartbeat echo: a heartbeat whose id starts with this byte is an answer to the peer's heartbeat and is never answered.
+        // 0.2.0 / 0.2.1 peers check only the id's LENGTH, so they accept an echo as an ordinary heartbeat (and never send one).
+        private const byte EchoMarker = 1;
+
+        /// <summary>Echoes this session has sent (tests).</summary>
+        internal int EchoesSent => Volatile.Read(ref _echoesSent);
+        private int _echoesSent;
 
         private long _lastHeard;
         private Task? _heartbeat;
@@ -379,20 +395,30 @@ namespace SpawnDev.Swarm.Transport
             {
                 await Task.WhenAny(Task.Delay(HeartbeatInterval, TimeProvider), _closed.Task);
                 if (_closed.Task.IsCompleted) return;
-                if (!SuppressHeartbeat)
-                {
-                    var ping = new CanonicalWriter().U16(TypePing).Bytes(new byte[16]).U64(0).Bytes(Array.Empty<byte>()).ToArray();
-                    lock (_wireLocks[0])
-                    {
-                        try { if (!_closed.Task.IsCompleted && _channels[0].ReadyState == "open") _channels[0].Send(ping); } catch { }
-                    }
-                }
+                if (!SuppressHeartbeat && !SuppressHeartbeatTimer) SendHeartbeat(echo: false);
                 if (TimeProvider.GetElapsedTime(Volatile.Read(ref _lastHeard)) > silence)
                 {
                     CloseDetail = $"nothing from the peer for {silence.TotalMilliseconds:0} ms";
                     Close(SwarmCloseReason.PeerUnresponsive);
                     return;
                 }
+            }
+        }
+
+        private bool SendHeartbeat(bool echo)
+        {
+            var id = new byte[16];
+            if (echo) id[0] = EchoMarker;
+            var ping = new CanonicalWriter().U16(TypePing).Bytes(id).U64(0).Bytes(Array.Empty<byte>()).ToArray();
+            lock (_wireLocks[0])
+            {
+                try
+                {
+                    if (_closed.Task.IsCompleted || _channels[0].ReadyState != "open") return false;
+                    _channels[0].Send(ping);
+                    return true;
+                }
+                catch { return false; }
             }
         }
 
@@ -407,6 +433,10 @@ namespace SpawnDev.Swarm.Transport
                     var r = new CanonicalReader(message, maxLength: 64);
                     r.U16(); var id = r.Bytes(); var seq = r.U64(); var body = r.Bytes(); r.End();
                     if (id.Length != 16 || seq != 0 || body.Length != 0) throw new CanonicalFormatException("Bad heartbeat frame.");
+                    // Answer the peer's heartbeat at once, from this receive event rather than a timer: a background browser tab
+                    // throttles its timers (worst 1 s-timer gap 2.97 s, PMT Bench.HiddenTabTimers 2026-11-30) but still handles
+                    // network events promptly (worst gap between its answers 2.07 s), so the peer keeps hearing it.
+                    if (id[0] != EchoMarker && !SuppressHeartbeat && SendHeartbeat(echo: true)) Interlocked.Increment(ref _echoesSent);
                 }
                 catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); }
                 return;

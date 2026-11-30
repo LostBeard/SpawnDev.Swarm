@@ -32,8 +32,12 @@ namespace SpawnDev.Swarm.DemoConsole
             Must(await verifierA.AcceptAsync((await SwarmRegistry.CreateSignedAsync(root, hiveId, seq, members, owners, Array.Empty<SwarmRevocation>())).ToWire()), "A's first registry");
 
             var sessionUp = new TaskCompletionSource<SwarmSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // SWARM_BENCH_BEATS: the host's MissedBeatsBeforeClose (default: the library default, 6).
+            var beats = int.TryParse(Environment.GetEnvironmentVariable("SWARM_BENCH_BEATS")?.Trim(), out var bb) ? bb : 6;
+            Console.WriteLine($"BENCH host MissedBeatsBeforeClose = {beats}");
             await using var ca = new SwarmConnector(crypto, a, verifierA, trackerUrl)
             {
+                MissedBeatsBeforeClose = beats,
                 OnSession = s => { s.Start(); sessionUp.TrySetResult(s); return Task.CompletedTask; },
             };
             await ca.StartAsync();

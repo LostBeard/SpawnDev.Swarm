@@ -4,6 +4,7 @@
 @using SpawnDev.Swarm.Registry
 @using SpawnDev.Swarm.Transport
 @using SpawnDev.SpawnJS.Cryptography
+@using SpawnDev.SpawnJS.JSObjects
 @implements IAsyncDisposable
 
 @*
@@ -68,8 +69,29 @@
         State = "session";
         _ = session.Closed.ContinueWith(t => { State = "closed:" + t.Result; InvokeAsync(StateHasChanged); });
         _ = TickLoopAsync(session);
+        StartWorkerTicks(session);
         InvokeAsync(StateHasChanged);
         return Task.CompletedTask;
+    }
+
+    /// <summary>A tick driven by a dedicated Worker's 1 s setInterval (payload: u32 Worker sequence). Data's idea: background
+    /// throttling targets the page's own timers, so a Worker's timer may hold 1 s and could carry the heartbeat.</summary>
+    public const ushort WorkerTickType = 0x303;
+
+    Worker? _tickWorker;
+    string? _tickWorkerUrl;
+
+    void StartWorkerTicks(SwarmSession session)
+    {
+        using var blob = new Blob(new[] { "let n = 0; setInterval(() => postMessage(++n), 1000);" }, new BlobOptions { Type = "text/javascript" });
+        _tickWorkerUrl = URL.CreateObjectURL(blob);
+        _tickWorker = new Worker(_tickWorkerUrl);
+        _tickWorker.OnMessage += (MessageEvent e) =>
+        {
+            if (session.Closed.IsCompleted) return;
+            var payload = BitConverter.GetBytes((uint)e.GetData<double>());
+            _ = session.SendAsync(WorkerTickType, payload).ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
+        };
     }
 
     async Task TickLoopAsync(SwarmSession session)
@@ -89,6 +111,8 @@
     public async ValueTask DisposeAsync()
     {
         _stop.Cancel();
+        if (_tickWorker != null) { _tickWorker.Terminate(); _tickWorker.Dispose(); }
+        if (_tickWorkerUrl != null) URL.RevokeObjectURL(_tickWorkerUrl);
         if (_connector != null) await _connector.DisposeAsync();
     }
 }

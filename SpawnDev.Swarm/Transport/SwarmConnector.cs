@@ -60,6 +60,26 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>How many offers each announce carries.</summary>
         public int NumWant { get; init; } = 5;
 
+        /// <summary>Each session's <see cref="SwarmSession.HeartbeatInterval"/> (default 1 s).</summary>
+        public TimeSpan HeartbeatInterval
+        {
+            get => _heartbeatInterval;
+            init => _heartbeatInterval = value > TimeSpan.Zero ? value : throw new ArgumentOutOfRangeException(nameof(HeartbeatInterval), "must be positive");
+        }
+        private readonly TimeSpan _heartbeatInterval = TimeSpan.FromSeconds(1);
+
+        /// <summary>
+        /// Each session's <see cref="SwarmSession.MissedBeatsBeforeClose"/> (default 6, at least 2). A hive with only desktop peers can
+        /// set 3 for faster crash detection; keep 6 where browser peers may sit in a background tab (see the session's remarks).
+        /// The connector creates the sessions, so this is the only place a connector user can set it.
+        /// </summary>
+        public int MissedBeatsBeforeClose
+        {
+            get => _missedBeats;
+            init => _missedBeats = value >= 2 ? value : throw new ArgumentOutOfRangeException(nameof(MissedBeatsBeforeClose), "must be at least 2");
+        }
+        private readonly int _missedBeats = 6;
+
         /// <summary>Creates a connector for this device.</summary>
         public SwarmConnector(IPortableCrypto crypto, SwarmKey deviceKey, RegistryVerifier verifier, string trackerUrl, RTCPeerConnectionConfig? config = null)
         {
@@ -152,7 +172,11 @@ namespace SpawnDev.Swarm.Transport
             }
             var result = await new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout }.RunAsync(ctl);
             if (!result.Succeeded) { Fail(state, result); return; }
-            var session = new SwarmSession(result.PeerDevicePublicKey!, _verifier, ctl, state.Bulk!);
+            var session = new SwarmSession(result.PeerDevicePublicKey!, _verifier, ctl, state.Bulk!)
+            {
+                HeartbeatInterval = HeartbeatInterval,
+                MissedBeatsBeforeClose = MissedBeatsBeforeClose,
+            };
             // When the session ends (PeerUnresponsive, revoked, closed), end its connection too. SpawnDev.RTC's room handler
             // keeps a CONNECTED connection against duplicate offers from the same peer (RTC 2.5.1), so a dead session's
             // still-connected peer connection would otherwise block that peer from reconnecting until ICE gives up (~17.5 s).

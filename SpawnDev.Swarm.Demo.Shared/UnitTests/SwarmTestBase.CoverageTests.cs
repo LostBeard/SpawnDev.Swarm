@@ -144,7 +144,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
 
         /// <summary>
         /// A peer that stays connected at the transport level but goes silent (no heartbeat, nothing else) is closed
-        /// PeerUnresponsive after about three missed beats (default 1 s x 3), not after ICE's ~17.5 s (Data, 2026-11-29: request
+        /// PeerUnresponsive after MissedBeatsBeforeClose missed beats (default 1 s x 6), not after ICE's ~17.5 s (Data, 2026-11-29: request
         /// failover waits on this).
         /// </summary>
         [TestMethod(Timeout = 60_000)]
@@ -160,6 +160,24 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             // Closes once silence passes the limit, checked once per beat: between the limit and the limit plus a beat and slack.
             Expect(sw.Elapsed > limit - TimeSpan.FromMilliseconds(500) && sw.Elapsed < limit + p.B.HeartbeatInterval + TimeSpan.FromSeconds(2.5),
                 $"closed after {sw.ElapsedMilliseconds} ms; expected just over {limit.TotalMilliseconds:0} ms ({p.B.MissedBeatsBeforeClose} missed beats)");
+        }
+
+        /// <summary>
+        /// A peer whose heartbeat TIMER is starved (a background browser tab) but whose network events still run stays open: it
+        /// answers each of the other side's heartbeats at once (an echo), so B keeps hearing it. Echoes are never answered, so
+        /// B, which hears only echoes, sends none (no ping storm). Bench basis: hidden-tab 1 s timers reach 2.97 s gaps, answers to
+        /// the peer's pings 2.07 s (PMT Bench.HiddenTabTimers, 2026-11-30).
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_TimerStarvedPeer_EchoesKeepOpen()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.A.SuppressHeartbeatTimer = true;
+            p.A.Start(); p.B.Start();
+            await Task.Delay(p.B.HeartbeatInterval * p.B.MissedBeatsBeforeClose * 2); // twice B's silence limit, A sending no beat of its own
+            Expect(!p.B.Closed.IsCompleted, $"B closed its timer-starved peer: {(p.B.Closed.IsCompleted ? p.B.Closed.Result : default)} ({p.B.CloseDetail})");
+            Expect(p.A.EchoesSent >= p.B.MissedBeatsBeforeClose, $"A echoed {p.A.EchoesSent} of B's heartbeats");
+            Expect(p.B.EchoesSent == 0, $"B answered {p.B.EchoesSent} echoes: an echo must never be answered");
         }
 
         /// <summary>An idle but healthy pair stays open well past the silence limit: the heartbeats alone keep it alive.</summary>
