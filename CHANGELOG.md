@@ -1,7 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.2.10 (2026-11-30)
 
+Additive; interoperates with 0.2.x. On SpawnDev.RTC 2.5.3 and SpawnDev.SpawnJS.Cryptography 2.2.0 (was 2.1.6).
+
+- **A device keeps one identity across restarts** (PLAN-Swarm 2c, with Data's key store in SpawnJS.Cryptography 2.2.0):
+  `SwarmKey.LoadOrCreateAsync(crypto, name)` returns the key saved under `name`, or generates a NON-extractable key and saves it
+  first. Also `SaveAsync(name)`, `LoadAsync(crypto, name)` (null when absent; a saved public-only key loads public-only) and
+  `DeleteAsync(crypto, name)`. In a browser the key itself goes into IndexedDB and is never exported, so it stays
+  non-extractable; on desktop it is a per-user file (DPAPI on Windows). `LoadOrCreateAsync` refuses a public-only key saved under
+  the name. Test `Keys_SaveLoad_LoadOrCreateKeepsTheDevice` (desktop + Chrome), red-checked (always creating: the device's key
+  changes; loading every key as a signer: refused).
 - `SwarmKey.Key` (the platform key, for key storage) and `SwarmKey.FromKeyAsync(crypto, key)`, which wraps a stored SIGNING key
   without copying or exporting it, so a non-extractable browser CryptoKey reloaded from IndexedDB stays non-extractable. A test
   signature must verify under the key's own public key; a public-only key is refused (`ArgumentException`). PLAN-Swarm 2c, asked

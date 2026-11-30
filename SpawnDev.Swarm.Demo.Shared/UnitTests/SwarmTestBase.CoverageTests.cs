@@ -298,6 +298,50 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// A device keeps one identity across restarts (PLAN-Swarm 2c, on SpawnJS.Cryptography 2.2.0's key store): LoadOrCreateAsync
+        /// makes and saves a non-extractable key the first time and returns the SAME key the next time (same public key, signs as
+        /// that device, still non-extractable). A public-only key saved under a name loads public-only, and LoadOrCreateAsync
+        /// refuses it as a device key. Delete removes both.
+        /// </summary>
+        [TestMethod]
+        public async Task Keys_SaveLoad_LoadOrCreateKeepsTheDevice()
+        {
+            var tag = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(6));
+            var deviceName = "swarm-test-device-" + tag;
+            var peerName = "swarm-test-peer-" + tag;
+            bool d1 = false, d2 = false;
+            try
+            {
+                var first = await Identity.SwarmKey.LoadOrCreateAsync(Crypto, deviceName);
+                Expect(first.CanSign, "the created device key cannot sign");
+                var again = await Identity.SwarmKey.LoadOrCreateAsync(Crypto, deviceName);
+                Expect(again.PublicKey.SequenceEqual(first.PublicKey), "the second LoadOrCreateAsync returned a different key: the device lost its identity");
+                var message = System.Text.Encoding.UTF8.GetBytes("handshake proof");
+                Expect(await first.VerifyAsync(message, await again.SignAsync(message)), "the reloaded key's signature does not verify under the first");
+                Exception? export = null;
+                try { await again.ExportPrivateKeyAsync(); } catch (Exception ex) { export = ex; }
+                Expect(export != null, "the reloaded device key's private key is exportable");
+
+                var peer = await Identity.SwarmKey.FromPublicKeyAsync(Crypto, (await Identity.SwarmKey.GenerateAsync(Crypto)).PublicKey);
+                await peer.SaveAsync(peerName);
+                var pinned = await Identity.SwarmKey.LoadAsync(Crypto, peerName);
+                Expect(pinned != null && !pinned.CanSign && pinned.PublicKey.SequenceEqual(peer.PublicKey), "a saved public-only key did not load as the same public-only key");
+                Exception? refused = null;
+                try { await Identity.SwarmKey.LoadOrCreateAsync(Crypto, peerName); } catch (Exception ex) { refused = ex; }
+                Expect(refused is InvalidOperationException, $"LoadOrCreateAsync accepted a public-only key as the device ({refused?.GetType().Name ?? "no exception"})");
+            }
+            finally
+            {
+                // Clean up without throwing here, so a failure above is the one reported.
+                d1 = await Identity.SwarmKey.DeleteAsync(Crypto, deviceName);
+                d2 = await Identity.SwarmKey.DeleteAsync(Crypto, peerName);
+            }
+            Expect(d1 && d2, $"delete did not remove both keys (device {d1}, peer {d2})");
+            Expect(await Identity.SwarmKey.LoadAsync(Crypto, deviceName) == null, "a deleted key still loads");
+            Expect(!await Identity.SwarmKey.DeleteAsync(Crypto, deviceName), "deleting a missing key returned true");
+        }
+
+        /// <summary>
         /// Test 22. A device key is generated non-extractable (as <see cref="Identity.SwarmKey.GenerateAsync"/> does by default):
         /// exporting its private key must fail. Where the platform cannot enforce that, the test fails with the reason, so the
         /// gap is visible rather than skipped silently.

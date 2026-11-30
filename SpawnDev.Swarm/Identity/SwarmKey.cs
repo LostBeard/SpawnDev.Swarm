@@ -98,6 +98,7 @@ namespace SpawnDev.Swarm.Identity
         public static async Task<SwarmKey> FromKeyAsync(IPortableCrypto crypto, PortableEd25519Key key)
         {
             ArgumentNullException.ThrowIfNull(key);
+            if (!key.HasPrivateKey) throw new ArgumentException("The key is public-only and cannot sign; use FromPublicKeyAsync for a public-only key.", nameof(key));
             var publicKey = RawFromSpki(await crypto.ExportPublicKeySpki(key));
             var restored = new SwarmKey(crypto, key, publicKey, canSign: true);
             var probe = System.Text.Encoding.ASCII.GetBytes("SpawnDev.Swarm.SwarmKey.FromKeyAsync probe");
@@ -108,6 +109,49 @@ namespace SpawnDev.Swarm.Identity
                 throw new ArgumentException("The key's signature does not verify under its own public key.", nameof(key));
             return restored;
         }
+
+        /// <summary>
+        /// Saves this key in the platform's key store under <paramref name="name"/> (SpawnJS.Cryptography 2.2.0), replacing any key
+        /// saved under it. Browser: the key itself goes into IndexedDB and is never exported, so a non-extractable key stays
+        /// non-extractable. Desktop: a per-user file (DPAPI on Windows). Names are 1 to 100 characters of [A-Za-z0-9._-], not
+        /// starting with '.'. A public-only key can be saved too (for pinning a peer).
+        /// </summary>
+        public Task SaveAsync(string name) => _crypto.SaveEd25519KeyAsync(_key, name);
+
+        /// <summary>
+        /// Loads the key saved under <paramref name="name"/>, or null when none is. A key saved with its private key comes back as a
+        /// signing key (checked as in <see cref="FromKeyAsync"/>); a public-only one comes back public-only (<see cref="CanSign"/> false).
+        /// </summary>
+        public static async Task<SwarmKey?> LoadAsync(IPortableCrypto crypto, string name)
+        {
+            var key = await crypto.LoadEd25519KeyAsync(name);
+            if (key == null) return null;
+            if (key.HasPrivateKey) return await FromKeyAsync(crypto, key);
+            return new SwarmKey(crypto, key, RawFromSpki(await crypto.ExportPublicKeySpki(key)), canSign: false);
+        }
+
+        /// <summary>
+        /// This device's key under <paramref name="name"/>: the saved one, or a new NON-extractable key that is saved first. Call it at
+        /// every start, so the device keeps one identity and the registry need not change. Throws
+        /// <see cref="InvalidOperationException"/> when a public-only key is saved under the name (it cannot be this device), and
+        /// when the platform cannot store a non-extractable key (a browser without WebCrypto Ed25519 uses managed keys, which the
+        /// store keeps only when extractable).
+        /// </summary>
+        public static async Task<SwarmKey> LoadOrCreateAsync(IPortableCrypto crypto, string name)
+        {
+            var existing = await LoadAsync(crypto, name);
+            if (existing != null)
+            {
+                if (!existing.CanSign) throw new InvalidOperationException($"The key saved as '{name}' is public-only; it cannot be this device's key.");
+                return existing;
+            }
+            var created = await GenerateAsync(crypto, extractable: false);
+            await created.SaveAsync(name);
+            return created;
+        }
+
+        /// <summary>Deletes the key saved under <paramref name="name"/>. True when one was deleted.</summary>
+        public static Task<bool> DeleteAsync(IPortableCrypto crypto, string name) => crypto.DeleteKeyAsync(name);
 
         /// <summary>Signs canonical bytes.</summary>
         public Task<byte[]> SignAsync(byte[] canonicalBytes)
