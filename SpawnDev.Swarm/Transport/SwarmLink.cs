@@ -61,14 +61,17 @@ namespace SpawnDev.Swarm.Transport
         /// <see cref="SwarmSession.MissedBeatsBeforeClose"/>). Default: <c>new SwarmSession(end.PeerDevicePublicKey, end.Verifier, end.Control, end.Bulk)</c>.
         /// It must use the end's channels; it is called once per end, A first.</param>
         /// <param name="openTimeout">How long the data channels may take to open. Default 20 s.</param>
+        /// <param name="rtcConfig">The peer connections' config, for both ends (null: defaults). On desktop the SCTP burst settings cap data
+        /// channel throughput: the defaults (4 chunks per 50 ms) move about 0.1 MB/s, measured 2026-11-30; see
+        /// <see cref="RTCPeerConnectionConfig.X_SctpMaxBurst"/>.</param>
         public static async Task<SwarmLink> ConnectAsync(IPortableCrypto crypto, SwarmKey keyA, RegistryVerifier verifierA, SwarmKey keyB, RegistryVerifier verifierB,
-            Func<SwarmLinkEnd, SwarmSession>? createSession = null, TimeSpan? openTimeout = null)
+            Func<SwarmLinkEnd, SwarmSession>? createSession = null, TimeSpan? openTimeout = null, RTCPeerConnectionConfig? rtcConfig = null)
         {
             ArgumentNullException.ThrowIfNull(crypto);
             ArgumentNullException.ThrowIfNull(keyA); ArgumentNullException.ThrowIfNull(verifierA);
             ArgumentNullException.ThrowIfNull(keyB); ArgumentNullException.ThrowIfNull(verifierB);
-            var pcA = RTCPeerConnectionFactory.Create(new RTCPeerConnectionConfig());
-            var pcB = RTCPeerConnectionFactory.Create(new RTCPeerConnectionConfig());
+            var pcA = RTCPeerConnectionFactory.Create(rtcConfig ?? new RTCPeerConnectionConfig());
+            var pcB = RTCPeerConnectionFactory.Create(rtcConfig ?? new RTCPeerConnectionConfig());
             try
             {
                 pcA.OnIceCandidate += c => { if (c != null) _ = pcB.AddIceCandidate(c); };

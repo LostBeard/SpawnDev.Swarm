@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.6 (2026-11-30)
+
+- **`SwarmLink.ConnectAsync(..., rtcConfig:)`**: the peer connections' config for both ends. On desktop, SIPSorcery's SCTP
+  sender sends at most `X_SctpMaxBurst` chunks (default 4 x ~1300 B) per `X_SctpBurstPeriodMilliseconds` (default 50) when no
+  SACK wakes it, so a Swarm session moved about 0.2 MB/s (Lore: a 32 MB slice took 5 min 51 s).
+  - Measured on GATEGAMER (desktop lane, in process, 256 KB bulk messages): default 0.23 MB/s; 64/10 ms 4.4-4.9 MB/s; 128/5 ms
+    7.9 MB/s; 256/2 ms 10.5 MB/s; 512/1 ms 12.4 MB/s. Only the sender's setting matters.
+  - `SwarmConnector` already took a config, so LAN deployments can tune it. The browser's native stack is unaffected.
+  - The real fix, congestion control in the SIPSorcery fork, is an open item in SpawnDev.RTC.
+- **`Bench_BulkThroughput`** (both lanes): measures default and tuned bulk throughput and requires 2 MB/s tuned. Red check: with
+  the sending end ignoring the config, it falls to 0.25 MB/s and fails.
+
 ## 0.2.5 (2026-11-30)
 
 On SpawnDev.RTC 2.5.2 and SpawnDev.SpawnJS.Cryptography 2.1.6. Interoperates with 0.2.0 to 0.2.4.
