@@ -215,6 +215,35 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// Signer keys come from peers (lease signers, relay origins), so any 32 bytes can arrive. Keys that are not valid Ed25519
+        /// points (y &gt;= p, or a y with no x on the curve) must verify FALSE and never throw, on both platforms. Measured
+        /// 2026-11-30 on SpawnJS.Cryptography 2.1.6: neither the browser nor desktop refuses any of these at import (2.1.6 validates
+        /// the SPKI encoding, which Swarm always builds correctly from the raw bytes), so this exercises the verify path, where 2.1.6
+        /// no longer turns an internal error into "invalid".
+        /// </summary>
+        [TestMethod]
+        public async Task Keys_UnimportablePublicKey_VerifiesFalse()
+        {
+            // 32-byte values that are not valid Ed25519 public keys on at least some platforms: y >= p (non-canonical), and y values
+            // with no matching x on the curve. A peer can put any 32 bytes in a lease signer or a relay origin.
+            var candidates = new List<byte[]> { Enumerable.Repeat((byte)0xFF, 32).ToArray() };
+            for (byte y = 2; y < 12; y++) { var k = new byte[32]; k[0] = y; candidates.Add(k); }
+            var message = new byte[] { 1, 2, 3 };
+            var signature = new byte[64];
+            var refused = 0;
+            foreach (var raw in candidates)
+            {
+                try { await Identity.SwarmKey.FromPublicKeyAsync(Crypto, raw); }
+                catch (System.Security.Cryptography.CryptographicException) { refused++; }
+                bool ok;
+                try { ok = await Identity.SwarmKey.VerifyAsync(Crypto, raw, message, signature); }
+                catch (Exception ex) { throw new Exception($"VerifyAsync threw {ex.GetType().Name} for key {Hex(raw)[..16]}...: {ex.Message}"); }
+                Expect(!ok, $"a zero signature verified under key {Hex(raw)[..16]}...");
+            }
+            _ = refused; // 0 on Chrome 158 and desktop .NET 10 (2026-11-30): the import never fails for 32 well-encoded bytes
+        }
+
+        /// <summary>
         /// Test 22. A device key is generated non-extractable (as <see cref="Identity.SwarmKey.GenerateAsync"/> does by default):
         /// exporting its private key must fail. Where the platform cannot enforce that, the test fails with the reason, so the
         /// gap is visible rather than skipped silently.

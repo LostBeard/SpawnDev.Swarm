@@ -67,11 +67,19 @@ namespace SpawnDev.Swarm.Identity
             return await _crypto.Verify(_key, canonicalBytes, signature);
         }
 
-        /// <summary>Verifies an Ed25519 signature by a raw public key, importing the key for this one check.</summary>
+        /// <summary>
+        /// Verifies an Ed25519 signature by a raw public key, importing the key for this one check. A key the platform cannot import
+        /// verifies nothing: false, never a throw. The key comes from a peer (a lease's signer, a relayed message's origin).
+        /// SpawnJS.Cryptography 2.1.6 throws CryptographicException for a malformed SPKI at import; Swarm builds the SPKI from the raw
+        /// 32 bytes, and on 2026-11-30 neither Chrome nor desktop refused any 32 bytes at import (off-curve keys simply fail to
+        /// verify), so this catch is a defence, not a path the tests reach. Errors during verification itself still propagate.
+        /// </summary>
         public static async Task<bool> VerifyAsync(IPortableCrypto crypto, byte[] rawPublicKey, byte[] canonicalBytes, byte[] signature)
         {
             if (rawPublicKey is not { Length: 32 } || signature is not { Length: 64 }) return false;
-            var key = await FromPublicKeyAsync(crypto, rawPublicKey);
+            SwarmKey key;
+            try { key = await FromPublicKeyAsync(crypto, rawPublicKey); }
+            catch (System.Security.Cryptography.CryptographicException) { return false; }
             return await key.VerifyAsync(canonicalBytes, signature);
         }
 

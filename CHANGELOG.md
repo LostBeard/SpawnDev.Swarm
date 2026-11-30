@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.4 (2026-11-30)
+
+On SpawnDev.RTC 2.5.2 and SpawnDev.SpawnJS.Cryptography 2.1.6. Interoperates with 0.2.0 to 0.2.3.
+
+- **SpawnJS.Cryptography 2.1.6** (Data): WebCrypto Ed25519 support is decided by one explicit probe, so a malformed key from a
+  peer can no longer flip the whole process to managed keys, and every later device key keeps the browser's protection.
+  Malformed SPKI/PKCS8 keys throw the same CryptographicException on desktop and in the browser. Found from the Ed25519
+  browser probe in PLAN-Swarm open item 2.
+- **`SwarmKey.VerifyAsync(crypto, rawKey, ...)` returns false, never throws, for a key that cannot be imported.** Signer keys
+  come from peers. On 2026-11-30 neither Chrome nor desktop refused any 32 well-encoded bytes at import, so the catch is a
+  defence. The test `Keys_UnimportablePublicKey_VerifiesFalse` checks that off-curve and non-canonical keys verify false and
+  never throw on both platforms. 2.1.6 no longer turns an internal verify error into "invalid", so a throw there was possible.
+
 ## 0.2.3 (2026-11-30)
 
 On SpawnDev.RTC 2.5.2. Interoperates with 0.2.0 to 0.2.2 (same handshake version).
