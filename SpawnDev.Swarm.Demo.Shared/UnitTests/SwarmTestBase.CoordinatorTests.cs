@@ -160,6 +160,35 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// The measured default (PLAN-Swarm item 3): the constructor without a duration uses 6 s, and a two-member hive on it elects
+        /// the top-ranked member, then fails over to the other within about 1.5 x L of the coordinator's death (plus slack).
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Lease_DefaultDuration_SixSeconds_ElectsAndFailsOver()
+        {
+            Expect(SwarmCoordinator.DefaultLeaseDuration == TimeSpan.FromSeconds(6), $"DefaultLeaseDuration is {SwarmCoordinator.DefaultLeaseDuration}, not the measured 6 s");
+            using var h = await NewTestHiveAsync(("A", SwarmRole.Coordinator, 20), ("B", SwarmRole.Coordinator, 10));
+            foreach (var n in h.Nodes)
+            {
+                n.Coordinator.Dispose();
+                var c = new SwarmCoordinator(Crypto, n.Key, n.Verifier);
+                var node = n;
+                c.OnChanged += ch => { lock (node.Changes) node.Changes.Add(ch); };
+                c.OnRejected += (d, _) => { lock (node.Rejections) node.Rejections.Add(d); };
+                n.Coordinator = c;
+                Expect(c.LeaseDuration == SwarmCoordinator.DefaultLeaseDuration, $"the constructor without a duration gave {c.LeaseDuration}");
+            }
+            var l = SwarmCoordinator.DefaultLeaseDuration;
+            await MeshAsync(h.Nodes);
+            foreach (var n in h.Nodes) n.Coordinator.Start();
+            await AgreeAsync(h.Nodes, h["A"], 1, Ms(l) * 3, "first claim on the default lease");
+            var killed = System.Diagnostics.Stopwatch.StartNew();
+            h["A"].Kill();
+            await AgreeAsync(h.Nodes, h["B"], 2, Ms(l * 2.5), "failover on the default lease");
+            Expect(killed.Elapsed <= l * 2.5, $"failover took {killed.ElapsedMilliseconds} ms");
+        }
+
+        /// <summary>
         /// The coordinator's process dies (no goodbye, links dropped): the next-ranked member takes over at Term + 1 and every
         /// survivor agrees (plan test 10).
         /// </summary>

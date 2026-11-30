@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `SwarmCoordinator.DefaultLeaseDuration` (6 s) and a constructor without a lease duration that uses it. 6 s is measured (PLAN-Swarm
+  item 3): a browser coordinator in a hidden tab held it for 10 minutes with no lapse, and a desktop crash fails over in about 9 s.
+  Test `Lease_DefaultDuration_SixSeconds_ElectsAndFailsOver`, red-checked.
+
 ## 0.2.8 (2026-11-30)
 
 Additive; interoperates with 0.2.x. On SpawnDev.RTC 2.5.3.

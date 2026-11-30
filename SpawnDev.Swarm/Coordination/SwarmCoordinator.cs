@@ -70,6 +70,15 @@ namespace SpawnDev.Swarm.Coordination
         /// <summary>The longest lease duration a member accepts.</summary>
         public static readonly TimeSpan MaxLeaseDuration = TimeSpan.FromMinutes(10);
 
+        /// <summary>
+        /// The measured default lease, 6 s (PLAN-Swarm open item 3): renewals every 2 s, so one lost renewal is survived, and a
+        /// coordinator crash fails over in about 1.5 x 6 = 9 s. Measured on GATEGAMER: a browser coordinator in a hidden tab held a 6 s
+        /// lease for 10 minutes with no lapse (renewal gaps median 2.0 s, max 3.6 s, least lease left 2.4 s); a killed desktop peer is
+        /// detected in 6.0 s at the default heartbeat. A shorter lease fails over faster but is only safe where every eligible
+        /// coordinator is a desktop process; never go below the worst renewal gap of the slowest eligible member.
+        /// </summary>
+        public static readonly TimeSpan DefaultLeaseDuration = TimeSpan.FromSeconds(6);
+
         private readonly IPortableCrypto _crypto;
         private readonly SwarmKey _deviceKey;
         private readonly RegistryVerifier _verifier;
@@ -112,11 +121,21 @@ namespace SpawnDev.Swarm.Coordination
         /// <summary>Raised for every received lease that was not accepted, with the rule that refused it.</summary>
         public event Action<LeaseDecision, SwarmLease?>? OnRejected;
 
+        /// <summary>Creates a coordinator for this device with the measured <see cref="DefaultLeaseDuration"/> (6 s).</summary>
+        /// <param name="crypto">The platform's crypto.</param>
+        /// <param name="deviceKey">This device's key; it signs the leases this device issues.</param>
+        /// <param name="verifier">The verifier holding the current verified registry (roles, priorities, owners).</param>
+        /// <param name="timeProvider">The clock. Only its monotonic timestamp is read, never the wall clock.</param>
+        public SwarmCoordinator(IPortableCrypto crypto, SwarmKey deviceKey, RegistryVerifier verifier, TimeProvider? timeProvider = null)
+            : this(crypto, deviceKey, verifier, DefaultLeaseDuration, timeProvider)
+        {
+        }
+
         /// <summary>Creates a coordinator for this device.</summary>
         /// <param name="crypto">The platform's crypto.</param>
         /// <param name="deviceKey">This device's key; it signs the leases this device issues.</param>
         /// <param name="verifier">The verifier holding the current verified registry (roles, priorities, owners).</param>
-        /// <param name="leaseDuration">How long a lease this member issues lasts.</param>
+        /// <param name="leaseDuration">How long a lease this member issues lasts. Every member of a hive should use the same value; see <see cref="DefaultLeaseDuration"/> for the measured default and when a shorter one is safe.</param>
         /// <param name="timeProvider">The clock. Only its monotonic timestamp is read, never the wall clock.</param>
         public SwarmCoordinator(IPortableCrypto crypto, SwarmKey deviceKey, RegistryVerifier verifier, TimeSpan leaseDuration, TimeProvider? timeProvider = null)
         {
