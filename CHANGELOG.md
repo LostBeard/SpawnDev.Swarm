@@ -2,11 +2,11 @@
 
 ## 0.2.1 (2026-11-29)
 
-On SpawnDev.RTC 2.5.1. Interoperates with 0.2.0 (same handshake version).
+On SpawnDev.RTC 2.5.2. Interoperates with 0.2.0 (same handshake version).
 
 - **Connector sessions survive tracker re-announces.** A session closed `ChannelClosed` about one re-announce interval after it
   came up (27 s browser, 64 s desktop, 30 s interval) while a second session to the same peer replaced it: SpawnDev.RTC let a
-  re-announce's fresh offer displace an established connection (fixed in RTC 2.5.1). Test
+  re-announce's fresh offer displace an established connection (fixed in RTC 2.5.2). Test
   `Connector_LongLivedSession_StaysSingleAndOpen` (25 s over 5 s re-announces, both lanes; red with RTC's fix reverted).
 - **`SwarmConnector` closes a session's peer connection when the session closes** (PeerUnresponsive, revoked, closed), so the
   peer can reconnect at once: RTC now keeps a connected connection against duplicate offers.
