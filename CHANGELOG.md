@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.5 (2026-11-30)
+
+On SpawnDev.RTC 2.5.2 and SpawnDev.SpawnJS.Cryptography 2.1.6. Interoperates with 0.2.0 to 0.2.4.
+
+Forward compatibility for the wires built on Swarm (Hive 0x400, SpawnDev.AI 0x100, SpawnGen 0x200). Today a new field, kind
+or message type in any of them closes the session in a mixed-version hive (Seven, Data and Lore, 2026-11-30):
+- **`CanonicalWriter.Extensions` / `CanonicalReader.Extensions(maxCount, maxBytes)`**: a list of (u16 tag, bytes) written as the
+  LAST field of a message, before End(). Receivers take the tags they know and skip the rest. Tags must be strictly ascending
+  with no duplicates, so the encoding stays unique if a message is ever signed. Count and total bytes are bounded (default 32 /
+  64 KiB). Values are slices of the input.
+- **`CanonicalReader.BytesSlice()`**: a byte string as a slice of the input, with no copy (`Bytes()` copies).
+- **`SwarmSession.ReserveRange(first, last)`**: an unregistered type inside a reserved range is dropped and counted
+  (`IgnoredMessages`) instead of closing the session. The sender must still be a current member. Unknown types outside every
+  reserved range still close it.
+
+Tests `Canonical_Extensions_RoundTripAndUnknownSkipped`, `Canonical_Extensions_OrderAndBoundsEnforced`,
+`Session_ReservedRange_UnknownTypeIgnored`. Red checks: six mutations (order and bounds on each side, copies instead of
+slices, the reserved range ignored), each fails its test.
+
 ## 0.2.4 (2026-11-30)
 
 On SpawnDev.RTC 2.5.2 and SpawnDev.SpawnJS.Cryptography 2.1.6. Interoperates with 0.2.0 to 0.2.3.

@@ -78,8 +78,43 @@ namespace SpawnDev.Swarm.Canonical
             return (int)len;
         }
 
-        /// <summary>Reads a length-prefixed byte string.</summary>
+        /// <summary>Reads a length-prefixed byte string (a copy).</summary>
         public byte[] Bytes() => Take(Length()).ToArray();
+
+        /// <summary>Reads a length-prefixed byte string as a slice of the input: no copy (it stays valid while the input does).</summary>
+        public ReadOnlyMemory<byte> BytesSlice()
+        {
+            var len = Length();
+            if (_pos + len > _data.Length) throw new CanonicalFormatException($"Truncated: needed {len} bytes at offset {_pos}, {_data.Length - _pos} left.");
+            var slice = _data.Slice(_pos, len);
+            _pos += len;
+            return slice;
+        }
+
+        /// <summary>
+        /// Reads an extension list (see <see cref="CanonicalWriter.Extensions"/>): tags strictly ascending, at most
+        /// <paramref name="maxCount"/> entries and <paramref name="maxBytes"/> value bytes, otherwise <see cref="CanonicalFormatException"/>.
+        /// Values are slices of the input. The caller takes the tags it knows and skips the rest.
+        /// </summary>
+        public IReadOnlyList<CanonicalExtension> Extensions(int maxCount = CanonicalExtension.DefaultMaxCount, int maxBytes = CanonicalExtension.DefaultMaxBytes)
+        {
+            var count = U32();
+            if (count > (uint)maxCount) throw new CanonicalFormatException($"{count} extensions exceed the limit of {maxCount}.");
+            var list = new List<CanonicalExtension>((int)count);
+            long total = 0;
+            int previous = -1;
+            for (int i = 0; i < count; i++)
+            {
+                var tag = U16();
+                if (tag <= previous) throw new CanonicalFormatException($"Extension tag {tag} is not above the previous {previous}: tags must be strictly ascending.");
+                previous = tag;
+                var value = BytesSlice();
+                total += value.Length;
+                if (total > maxBytes) throw new CanonicalFormatException($"Extension values exceed the limit of {maxBytes} bytes.");
+                list.Add(new CanonicalExtension(tag, value));
+            }
+            return list;
+        }
 
         /// <summary>Reads a length-prefixed UTF-8 string. Invalid UTF-8 is rejected.</summary>
         public string String()

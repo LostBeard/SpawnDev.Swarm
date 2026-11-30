@@ -204,6 +204,30 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             Expect(reason == SwarmCloseReason.UnknownType, $"expected UnknownType, got {reason}");
         }
 
+        /// <summary>
+        /// Forward compatibility: B reserves 0x500-0x5FF. A message of an UNREGISTERED type inside it (a newer peer's new type) is dropped
+        /// and counted, the session stays open and a registered type still arrives after it; an unregistered type OUTSIDE every reserved
+        /// range still closes the session.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_ReservedRange_UnknownTypeIgnored()
+        {
+            using var p = await ConnectSessionsAsync();
+            var got = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            p.B.Register(0x164, SwarmRole.Worker, m => { got.TrySetResult(m.Payload); return Task.CompletedTask; });
+            p.B.ReserveRange(0x500, 0x5FF);
+            p.A.Start(); p.B.Start();
+            await p.A.SendAsync(0x5AA, new byte[] { 1, 2 });
+            await p.A.SendAsync(0x164, new byte[] { 9 });
+            var payload = await Within(got.Task, 10000, "the registered message after the ignored one");
+            Expect(payload.AsSpan().SequenceEqual(new byte[] { 9 }), "wrong payload");
+            Expect(!p.B.Closed.IsCompleted, $"B closed on a reserved unknown type: {(p.B.Closed.IsCompleted ? p.B.Closed.Result : default)}");
+            Expect(p.B.IgnoredMessages == 1, $"B counted {p.B.IgnoredMessages} ignored messages, expected 1");
+            await p.A.SendAsync(0x6AA, new byte[] { 3 });
+            var reason = await Within(p.B.Closed, 10000, "B to close on an unreserved unknown type");
+            Expect(reason == SwarmCloseReason.UnknownType, $"expected UnknownType, got {reason}");
+        }
+
         /// <summary>Once B accepts a registry revoking A, A's next message closes the session: the role is re-read per message.</summary>
         [TestMethod(Timeout = 60_000)]
         public async Task Session_RevokedPeer_NextMessageCloses()

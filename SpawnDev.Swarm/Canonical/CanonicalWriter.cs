@@ -85,6 +85,29 @@ namespace SpawnDev.Swarm.Canonical
             return this;
         }
 
+        /// <summary>
+        /// Writes an extension list, the forward-compatibility field (Data and Seven, 2026-11-30): a u32 count, then each entry as a u16
+        /// tag and a byte string. Put it LAST in a message, just before the reader's End(), so a newer sender can add entries an older
+        /// receiver skips. Tags must be strictly ascending (no duplicates), so the encoding stays unique; the count and the total
+        /// value bytes are bounded. Null writes an empty list.
+        /// </summary>
+        public CanonicalWriter Extensions(IReadOnlyList<CanonicalExtension>? extensions,
+            int maxCount = CanonicalExtension.DefaultMaxCount, int maxBytes = CanonicalExtension.DefaultMaxBytes)
+        {
+            var list = extensions ?? Array.Empty<CanonicalExtension>();
+            if (list.Count > maxCount) throw new ArgumentException($"{list.Count} extensions exceed the limit of {maxCount}.", nameof(extensions));
+            long total = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (i > 0 && list[i].Tag <= list[i - 1].Tag) throw new ArgumentException("Extension tags must be strictly ascending.", nameof(extensions));
+                total += list[i].Value.Length;
+            }
+            if (total > maxBytes) throw new ArgumentException($"{total} extension bytes exceed the limit of {maxBytes}.", nameof(extensions));
+            U32((uint)list.Count);
+            foreach (var e in list) { U16(e.Tag); Bytes(e.Value.Span); }
+            return this;
+        }
+
         /// <summary>The canonical bytes written so far.</summary>
         public byte[] ToArray() => _stream.ToArray();
     }

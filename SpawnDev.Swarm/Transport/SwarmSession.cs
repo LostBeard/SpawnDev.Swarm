@@ -263,6 +263,27 @@ namespace SpawnDev.Swarm.Transport
             RegisterCore(type, minimumRole, handler);
         }
 
+        private readonly List<(ushort First, ushort Last)> _reserved = new();
+        private long _ignored;
+
+        /// <summary>
+        /// Reserves an application type range (forward compatibility, Data and Seven 2026-11-30): a message whose type lies in a reserved
+        /// range but has no handler is DROPPED and counted in <see cref="IgnoredMessages"/>, instead of closing the session, so a newer
+        /// peer can add message types an older one does not know. The sender must still be a current member. Registered types in the
+        /// range behave as usual; unknown types outside every reserved range still close the session. Call before <see cref="Start"/>.
+        /// Each consumer reserves its own range (SpawnDev.AI 0x100-0x1FF, SpawnGen 0x200-0x2FF, SpawnDev.Hive 0x400-0x4FF).
+        /// </summary>
+        public void ReserveRange(ushort first, ushort last)
+        {
+            if (first < FirstApplicationType) throw new ArgumentOutOfRangeException(nameof(first), $"Only application types ({FirstApplicationType} and up) can be reserved.");
+            if (last < first) throw new ArgumentOutOfRangeException(nameof(last));
+            if (_pump != null) throw new InvalidOperationException("Reserve ranges before Start.");
+            _reserved.Add((first, last));
+        }
+
+        /// <summary>Messages dropped because their type was unregistered inside a reserved range.</summary>
+        public long IgnoredMessages => Interlocked.Read(ref _ignored);
+
         private void RegisterCore(ushort type, SwarmRole minimumRole, Func<SwarmMessage, Task> handler)
         {
             if (_pump != null) throw new InvalidOperationException("Register every handler before Start.");
@@ -565,9 +586,17 @@ namespace SpawnDev.Swarm.Transport
 
         private async Task<bool> DispatchAsync(SwarmMessage message)
         {
-            if (!_handlers.TryGetValue(message.Type, out var h)) { Close(SwarmCloseReason.UnknownType); return false; }
             // The role is re-read from the CURRENT verified registry for every message.
             var reg = _verifier.Current;
+            if (!_handlers.TryGetValue(message.Type, out var h))
+            {
+                var reserved = false;
+                foreach (var (first, last) in _reserved) if (message.Type >= first && message.Type <= last) { reserved = true; break; }
+                if (!reserved) { Close(SwarmCloseReason.UnknownType); return false; }
+                if (reg == null || !reg.HasRole(PeerDevicePublicKey, SwarmRole.Worker)) { Close(SwarmCloseReason.Revoked); return false; }
+                Interlocked.Increment(ref _ignored);
+                return true;
+            }
             if (reg == null || !reg.HasRole(PeerDevicePublicKey, SwarmRole.Worker)) { Close(SwarmCloseReason.Revoked); return false; }
             if (!reg.HasRole(PeerDevicePublicKey, h.MinRole)) { Close(SwarmCloseReason.Unauthorized); return false; }
             try { await h.Handler(message); }
