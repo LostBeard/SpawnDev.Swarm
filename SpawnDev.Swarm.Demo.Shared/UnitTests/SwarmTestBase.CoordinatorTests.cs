@@ -98,10 +98,9 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         /// <summary>Connects two members over real RTC, attaches both coordinators, and starts both sessions.</summary>
         private async Task LinkAsync(Node a, Node b)
         {
-            var l = await ConnectLinkAsync(a.Key, a.Verifier, b.Key, b.Verifier);
+            var l = await SwarmLink.ConnectAsync(Crypto, a.Key, a.Verifier, b.Key, b.Verifier);
             a.Pcs.Add(l.PcA); b.Pcs.Add(l.PcB);
-            var sa = new SwarmSession(b.Key.PublicKey, a.Verifier, l.CtlA, l.BulkA);
-            var sb = new SwarmSession(a.Key.PublicKey, b.Verifier, l.CtlB, l.BulkB);
+            var (sa, sb) = (l.A, l.B);
             a.Sessions.Add(sa); b.Sessions.Add(sb);
             a.Relayer?.Attach(sa); b.Relayer?.Attach(sb);
             a.Coordinator.Attach(sa); b.Coordinator.Attach(sb);
@@ -214,6 +213,29 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             await LinkAsync(h["A"], h["B"]);
             // A ranks higher, so a rank-first rule would keep A; only the higher-term rule converges on B.
             await AgreeAsync(h.Nodes, h["B"], 2, Ms(TestLease) * 2, "after the partition heals");
+        }
+
+        /// <summary>
+        /// A coordinator whose tick timer is starved (a background browser tab: measured 2026-11-30, throttled ticks pushed
+        /// renewals to ~3 s apart, worst 5.2 s, with an L = 6 s lease) still renews in time, because it also runs the renew check
+        /// on each heartbeat a peer sends. Here A ticks only every 1.5 L, far too rarely to renew a 2 s lease (a third is due every
+        /// 0.67 s); B's 1 s heartbeats must keep it alive. Without that, B sees the lease lapse and claims term 2.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Lease_StarvedTick_RenewedByPeerHeartbeats()
+        {
+            using var h = await NewTestHiveAsync(("A", SwarmRole.Coordinator, 30), ("B", SwarmRole.Coordinator, 20));
+            var a = h["A"];
+            a.Coordinator.Dispose();
+            a.Coordinator = new SwarmCoordinator(Crypto, a.Key, a.Verifier, TestLease) { TickInterval = TestLease * 1.5 };
+            a.Coordinator.OnChanged += ch => { lock (a.Changes) a.Changes.Add(ch); };
+            await MeshAsync(h.Nodes);
+            foreach (var n in h.Nodes) n.Coordinator.Start();
+            // A claims on its first tick after listening one lease duration: about 1.5 L in.
+            await AgreeAsync(h.Nodes, a, 1, Ms(TestLease) * 6, "A's first claim");
+            await Task.Delay(TestLease * 4); // two of A's ticks, each 1.5 lease durations apart
+            await AgreeAsync(h.Nodes, a, 1, 100, "four lease durations later, A still holding term 1");
+            lock (h["B"].Changes) Expect(h["B"].Changes.All(c => c.Term == 1), $"B saw a change of term: {string.Join(", ", h["B"].Changes.Select(c => c.Term))}");
         }
 
         /// <summary>

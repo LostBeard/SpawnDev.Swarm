@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.3 (2026-11-30)
+
+On SpawnDev.RTC 2.5.2. Interoperates with 0.2.0 to 0.2.2 (same handshake version).
+
+- **`SwarmLink.ConnectAsync`**: two devices connected in one process over real RTC (real DTLS, data channels and handshake), with
+  a session on each side, created but not started, for tests of anything built on Swarm sessions (Lore, for SpawnGen's M4 gate).
+  Channels are wrapped as they open, so early messages are kept, and both handshakes run at once. An optional factory sets
+  init-only session options. Data channels that don't open in time throw with each connection's state. The Swarm suite's own
+  session and coordinator tests now connect through it. Tests `SwarmLink_ConnectsAuthenticatedPair`,
+  `SwarmLink_UnenrolledDevice_Throws`.
+- **The coordinator also renews on peers' heartbeats.** Measured: a coordinator in a background tab held an L = 6 s lease for
+  10 minutes, but its throttled ticks rounded each 2 s renewal up to the next tick: renewals were 2970 ms apart (median), worst
+  5176 ms, with as little as 1809 ms of lease left. One lost renewal would have lapsed it. Heartbeats arrive as network events
+  about every second even in a hidden tab, so the renew check now runs on each one as well as on the tick (one renewal when both
+  see it due). Test `Lease_StarvedTick_RenewedByPeerHeartbeats`.
+- Correction to 0.2.2's notes: a second 10-minute hidden-tab run measured a worst gap between ping answers of 2609 ms (the first
+  run's 2074 ms was not the worst case), so 3 heartbeat beats leave only ~1.15x margin for browser peers. Keep 6 where browsers
+  may be.
+
 ## 0.2.2 (2026-11-30)
 
 On SpawnDev.RTC 2.5.2. Interoperates with 0.2.0 and 0.2.1 (same handshake version).

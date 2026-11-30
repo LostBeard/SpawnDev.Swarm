@@ -44,75 +44,14 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var reg = await RegistryAsync(s, 1, new[] { Member(a.PublicKey, roleA), Member(b.PublicKey, roleB) });
             var va = await PairedVerifierAsync(s, reg);
             var vb = await PairedVerifierAsync(s, reg);
-            var l = await ConnectLinkAsync(a, va, b, vb);
+            var l = await SwarmLink.ConnectAsync(Crypto, a, va, b, vb, e => e.Name == "A"
+                ? (highWaterA is long hw ? new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk) { HighWaterBytes = hw } : new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk))
+                : (windowB is int w ? new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk) { ReceiveWindowFrames = w } : new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk)));
             return new SessionPair
             {
-                PcA = l.PcA, PcB = l.PcB, CtlA = l.CtlA, BulkA = l.BulkA,
-                A = highWaterA is long hw ? new SwarmSession(b.PublicKey, va, l.CtlA, l.BulkA) { HighWaterBytes = hw } : new SwarmSession(b.PublicKey, va, l.CtlA, l.BulkA),
-                B = windowB is int w ? new SwarmSession(a.PublicKey, vb, l.CtlB, l.BulkB) { ReceiveWindowFrames = w } : new SwarmSession(a.PublicKey, vb, l.CtlB, l.BulkB),
+                PcA = l.PcA, PcB = l.PcB, CtlA = l.CtlA, BulkA = l.BulkA, A = l.A, B = l.B,
                 VerifierA = va, VerifierB = vb, Swarm = s, KeyA = a, KeyB = b,
             };
-        }
-
-        private sealed record SessionLink(IRTCPeerConnection PcA, IRTCPeerConnection PcB, RtcSwarmControlChannel CtlA, RtcSwarmControlChannel BulkA, RtcSwarmControlChannel CtlB, RtcSwarmControlChannel BulkB);
-
-        /// <summary>
-        /// Connects two devices over REAL RTC with swarm-ctl and swarm-bulk, wraps each channel the moment it opens, and runs
-        /// the handshake on swarm-ctl (both sides must succeed). Sessions are left to the caller.
-        /// </summary>
-        private async Task<SessionLink> ConnectLinkAsync(SwarmKey a, RegistryVerifier va, SwarmKey b, RegistryVerifier vb)
-        {
-            var pcA = RTCPeerConnectionFactory.Create(new RTCPeerConnectionConfig());
-            var pcB = RTCPeerConnectionFactory.Create(new RTCPeerConnectionConfig());
-            pcA.OnIceCandidate += c => { if (c != null) _ = pcB.AddIceCandidate(c); };
-            pcB.OnIceCandidate += c => { if (c != null) _ = pcA.AddIceCandidate(c); };
-            var bChannels = new Dictionary<string, TaskCompletionSource<RtcSwarmControlChannel>>
-            {
-                [RtcSwarmControlChannel.Label] = new(TaskCreationOptions.RunContinuationsAsynchronously),
-                [SwarmSession.BulkLabel] = new(TaskCreationOptions.RunContinuationsAsynchronously),
-            };
-            pcB.OnDataChannel += ch =>
-            {
-                // Wrap at once, so messages sent before the session starts are buffered, not lost.
-                void Opened() => bChannels[ch.Label].TrySetResult(new RtcSwarmControlChannel(pcB, ch));
-                if (ch.ReadyState == "open") Opened(); else ch.OnOpen += Opened;
-            };
-            async Task<RtcSwarmControlChannel> OpenOnA(string label)
-            {
-                var dc = pcA.CreateDataChannel(label);
-                var open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                dc.OnOpen += () => open.TrySetResult();
-                var wrapper = new RtcSwarmControlChannel(pcA, dc);
-                if (dc.ReadyState == "open") open.TrySetResult();
-                await open.Task;
-                return wrapper;
-            }
-            var ctlATask = OpenOnA(RtcSwarmControlChannel.Label);
-            var bulkATask = OpenOnA(SwarmSession.BulkLabel);
-            var offer = await pcA.CreateOffer();
-            await pcA.SetLocalDescription(offer);
-            await pcB.SetRemoteDescription(offer);
-            var answer = await pcB.CreateAnswer();
-            await pcB.SetLocalDescription(answer);
-            await pcA.SetRemoteDescription(answer);
-            var all = Task.WhenAll(ctlATask, bulkATask, bChannels[RtcSwarmControlChannel.Label].Task, bChannels[SwarmSession.BulkLabel].Task);
-            if (await Task.WhenAny(all, Task.Delay(20000)) != all)
-            {
-                // Say WHERE it stuck: once on GATEGAMER (2026-11-29, Lease_PartitionHeal desktop, 1 failure in 5 full gates; 0 in 80
-                // isolated and 4x-parallel runs) this timed out with no detail, so the cause could not be found.
-                static string Pc(string n, IRTCPeerConnection pc) => $"{n}: connection {pc.ConnectionState}, ice {pc.IceConnectionState}, gathering {pc.IceGatheringState}, signaling {pc.SignalingState}";
-                static string Done(Task t) => t.IsCompletedSuccessfully ? "open" : t.IsFaulted ? $"faulted ({t.Exception?.InnerException?.Message})" : "not open";
-                throw new Exception($"data channels did not open within 20 s ({Pc("A", pcA)}; {Pc("B", pcB)}; A ctl {Done(ctlATask)}, A bulk {Done(bulkATask)}, B ctl {Done(bChannels[RtcSwarmControlChannel.Label].Task)}, B bulk {Done(bChannels[SwarmSession.BulkLabel].Task)})");
-            }
-            var (ctlA, bulkA) = (await ctlATask, await bulkATask);
-            var (ctlB, bulkB) = (await bChannels[RtcSwarmControlChannel.Label].Task, await bChannels[SwarmSession.BulkLabel].Task);
-
-            var ha = new SwarmHandshake(Crypto, a, va).RunAsync(ctlA);
-            var hb = new SwarmHandshake(Crypto, b, vb).RunAsync(ctlB);
-            var (ra, rb) = (await ha, await hb);
-            if (!ra.Succeeded || !rb.Succeeded) throw new Exception($"test setup: handshake failed ({ra.Failure} / {rb.Failure})");
-            if (!ra.PeerDevicePublicKey!.AsSpan().SequenceEqual(b.PublicKey) || !rb.PeerDevicePublicKey!.AsSpan().SequenceEqual(a.PublicKey)) throw new Exception("test setup: handshake authenticated the wrong keys");
-            return new SessionLink(pcA, pcB, ctlA, bulkA, ctlB, bulkB);
         }
 
         private static async Task<T> Within<T>(Task<T> task, int ms, string what)

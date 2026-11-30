@@ -3,6 +3,7 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using SpawnDev.SpawnJS.Cryptography;
+using SpawnDev.Swarm.Coordination;
 using SpawnDev.Swarm.Identity;
 using SpawnDev.Swarm.Registry;
 using SpawnDev.Swarm.Transport;
@@ -38,7 +39,7 @@ namespace PlaywrightMultiTest
             server.BenchEnroll = async pubHex =>
             {
                 var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
-                    new[] { new SwarmMember(desk.PublicKey, SwarmRole.Coordinator, 10, "desktop", 1), new SwarmMember(Convert.FromHexString(pubHex), SwarmRole.Coordinator, 5, "tab", 1) },
+                    new[] { new SwarmMember(desk.PublicKey, SwarmRole.Coordinator, 5, "desktop", 1), new SwarmMember(Convert.FromHexString(pubHex), SwarmRole.Coordinator, 10, "tab", 1) },
                     new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
                 if (await verifier.AcceptAsync(reg.ToWire()) != RegistryDecision.Accepted) throw new Exception("desktop registry");
                 return JsonSerializer.Serialize(new { Tracker = trackerUrl, Hive = Convert.ToHexString(hiveId), Root = Convert.ToHexString(root.PublicKey), Registry = Convert.ToBase64String(reg.ToWire()) });
@@ -55,6 +56,14 @@ namespace PlaywrightMultiTest
             string phase = "visible";
             double? closedAt = null; string? closedReason = null;
             var sessionUp = new TaskCompletionSource<SwarmSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Lease (PLAN-Swarm open item 3): the TAB ranks first (priority 10) and holds an L = 6 s lease, renewing every 2 s from
+            // its tick loop; this desktop coordinator (rank 1) samples how much of the lease is left and records any change of
+            // coordinator (a lapse lets the desktop claim 3 s after expiry).
+            using var coord = new SwarmCoordinator(crypto, desk, verifier, TimeSpan.FromSeconds(6));
+            var leaseChanges = new List<string>();
+            coord.OnChanged += c => { lock (leaseChanges) leaseChanges.Add($"{clock.Elapsed.TotalSeconds:F1}s {phase} term {c.Term} {(c.Coordinator == null ? "none" : c.IsLocal ? "desktop" : "tab")}"); };
+            var renewals = new List<(double At, double GapMs, double MinLeftMs, string Phase)>();
+            var lapsedSamples = new Dictionary<string, int>();
             var pin = server.CertSha256;
             await using var connector = new SwarmConnector(crypto, desk, verifier, trackerUrl)
             {
@@ -70,7 +79,9 @@ namespace PlaywrightMultiTest
                         lock (pongs) if (pingSent.Remove(seq, out var sent)) pongs.Add((now, now - sent, phase));
                         return Task.CompletedTask;
                     });
+                    coord.Attach(s); // before Start, as the coordinator tests do
                     s.Start();
+                    coord.Start();
                     _ = s.Closed.ContinueWith(t => { closedAt = clock.Elapsed.TotalMilliseconds; closedReason = $"{t.Result} {s.CloseDetail}"; });
                     sessionUp.TrySetResult(s);
                     return Task.CompletedTask;
@@ -107,6 +118,29 @@ namespace PlaywrightMultiTest
                         catch (Exception ex) { ProjectRunner.LogStatus($"[Bench.HiddenTab] pinger stopped at ping {n}: {ex.GetType().Name}: {ex.Message}"); return; }
                     }
                 });
+                // Sample the lease every 50 ms: a jump up in what is left is a renewal arriving; the lowest value before it is
+                // the margin that renewal had; a value at or below zero is a lapse.
+                _ = Task.Run(async () =>
+                {
+                    double? prevLeft = null, lastRenewAt = null; double minLeft = double.MaxValue;
+                    while (!stopPings.IsCancellationRequested)
+                    {
+                        try { await Task.Delay(50, stopPings.Token); } catch (OperationCanceledException) { return; }
+                        var left = coord.LeaseRemaining?.TotalMilliseconds;
+                        var now = clock.Elapsed.TotalMilliseconds; var ph = phase;
+                        if (left is double l)
+                        {
+                            if (l <= 0) lock (lapsedSamples) lapsedSamples[ph] = lapsedSamples.GetValueOrDefault(ph) + 1;
+                            if (prevLeft is double p && l > p + 500)
+                            {
+                                if (lastRenewAt is double r) lock (renewals) renewals.Add((now, now - r, minLeft, ph));
+                                lastRenewAt = now; minLeft = double.MaxValue;
+                            }
+                            minLeft = Math.Min(minLeft, l);
+                        }
+                        prevLeft = left;
+                    }
+                });
                 var bench = await FindTargetAsync(http, "bench-hidden");
                 ProjectRunner.LogStatus($"[Bench.HiddenTab] session up (plain Chrome pid {chrome.Id}); visible {visible.TotalSeconds:0} s, background {hidden.TotalSeconds:0} s, visible {visibleAgain.TotalSeconds:0} s");
                 var v0 = await VisibilityAsync(bench.Ws);
@@ -132,6 +166,8 @@ namespace PlaywrightMultiTest
                 phase = "visible-again";
                 (await http.GetAsync($"json/close/{blankId}")).EnsureSuccessStatusCode();
                 (await http.GetAsync($"json/activate/{bench.Id}")).EnsureSuccessStatusCode();
+                // Closing the front tab left the page hidden in one of two runs (2026-11-30): bring it to the front over CDP too.
+                await CdpAsync(bench.Ws, "Page.bringToFront");
                 await Task.Delay(1000);
                 visibleAgainState = await VisibilityAsync(bench.Ws);
                 ProjectRunner.LogStatus($"[Bench.HiddenTab] after closing the front tab: {visibleAgainState}");
@@ -155,6 +191,8 @@ namespace PlaywrightMultiTest
             lock (pongs) { pp = pongs.ToList(); pingSentCount = pingSent.Count; }
             object PongSumm(string ph, Func<(double At, double RttMs, string Phase), double> f) => Summ(pp.Where(x => x.Phase == ph).Select(f));
             IEnumerable<double> PongGaps(string ph) { var x = pp.Where(y => y.Phase == ph).ToList(); return x.Zip(x.Skip(1), (u, v) => v.At - u.At); }
+            List<(double At, double GapMs, double MinLeftMs, string Phase)> rn; lock (renewals) rn = renewals.ToList();
+            List<string> lc; lock (leaseChanges) lc = leaseChanges.ToList();
             List<(double At, uint Seq, string Phase)> w;
             lock (workerTicks) w = workerTicks.ToList();
             var wg = w.Zip(w.Skip(1), (x, y) => (Gap: y.At - x.At, y.Phase, y.At)).ToList();
@@ -169,6 +207,12 @@ namespace PlaywrightMultiTest
                     .Select(g => new { minute = g.Key, ticks = g.Count(), maxGapMs = Math.Round(g.Max(x => x.Gap)) }).ToList(),
                 visibleAgain = Summ(gaps.Where(g => g.Phase == "visible-again").Select(g => g.Gap)),
                 ticks = a.Count,
+                leaseRenewalGapVisible = Summ(rn.Where(x => x.Phase == "visible").Select(x => x.GapMs)),
+                leaseRenewalGapHidden = Summ(rn.Where(x => x.Phase == "hidden").Select(x => x.GapMs)),
+                leaseRenewalGapVisibleAgain = Summ(rn.Where(x => x.Phase == "visible-again").Select(x => x.GapMs)),
+                leaseMinLeftHiddenMs = rn.Where(x => x.Phase == "hidden").Select(x => Math.Round(x.MinLeftMs)).DefaultIfEmpty(double.NaN).Min(),
+                leaseLapsedSamples = lapsedSamples,
+                leaseChanges = lc,
                 workerVisible = Summ(WorkerGaps("visible")),
                 workerHidden = Summ(WorkerGaps("hidden")),
                 workerHiddenByMinute = wgHidden.GroupBy(g => (int)((g.At - hiddenStart) / 60000)).OrderBy(g => g.Key)
@@ -204,6 +248,28 @@ namespace PlaywrightMultiTest
                 catch (HttpRequestException) { }
                 if (DateTime.UtcNow > deadline) throw new Exception($"no DevTools target with '{urlPart}'");
                 await Task.Delay(250);
+            }
+        }
+
+        // One CDP command on a short connection, closed again.
+        private static async Task CdpAsync(string wsUrl, string method)
+        {
+            using var ws = new ClientWebSocket();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await ws.ConnectAsync(new Uri(wsUrl), cts.Token);
+            await ws.SendAsync(Encoding.UTF8.GetBytes("{\"id\":1,\"method\":\"" + method + "\"}"), WebSocketMessageType.Text, true, cts.Token);
+            var buf = new byte[64 * 1024];
+            while (true)
+            {
+                var ms = new MemoryStream();
+                WebSocketReceiveResult r;
+                do { r = await ws.ReceiveAsync(buf, cts.Token); ms.Write(buf, 0, r.Count); } while (!r.EndOfMessage);
+                using var doc = JsonDocument.Parse(ms.ToArray());
+                if (doc.RootElement.TryGetProperty("id", out var id) && id.GetInt32() == 1)
+                {
+                    try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None); } catch { }
+                    return;
+                }
             }
         }
 

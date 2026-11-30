@@ -146,6 +146,22 @@ namespace SpawnDev.Swarm.Coordination
             get { lock (_sessions) return IsValid(Now) && IsMe(_current!.Coordinator); }
         }
 
+        /// <summary>
+        /// Benches: how long the current lease has left as this member sees it (negative once lapsed), or null with no lease or a
+        /// voided one. Sampled by PMT Bench.HiddenTabTimers to see how close a background tab's renewals come to expiry.
+        /// </summary>
+        internal TimeSpan? LeaseRemaining
+        {
+            get
+            {
+                lock (_sessions)
+                {
+                    if (_current == null || _currentVoid) return null;
+                    return TimeSpan.FromMilliseconds(_current.DurationMs + _currentGraceMs) - _time.GetElapsedTime(_currentAt, Now);
+                }
+            }
+        }
+
         private long Now => _time.GetTimestamp();
         private TimeSpan Since(long t) => _time.GetElapsedTime(t, Now);
         private bool IsMe(byte[] key) => key.AsSpan().SequenceEqual(_deviceKey.PublicKey);
@@ -184,7 +200,8 @@ namespace SpawnDev.Swarm.Coordination
         {
             session.RegisterService(LeaseType, m => OnLeaseMessageAsync(session, m));
             lock (_sessions) _sessions.Add(session);
-            _ = session.Closed.ContinueWith(_ => { lock (_sessions) _sessions.Remove(session); }, TaskScheduler.Default);
+            session.HeartbeatReceived += OnPeerHeartbeat;
+            _ = session.Closed.ContinueWith(_ => { session.HeartbeatReceived -= OnPeerHeartbeat; lock (_sessions) _sessions.Remove(session); }, TaskScheduler.Default);
             _ = SendFreshRenewalAsync(session);
         }
 
@@ -344,6 +361,30 @@ namespace SpawnDev.Swarm.Coordination
             }
         }
 
+        // Renewal is also checked on every heartbeat a peer sends (Seven, 2026-11-30). Measured: a coordinator in a background tab
+        // held an L = 6 s lease, but its throttled ticks (~2 s) rounded each 2 s renewal up to the next tick, giving renewals
+        // ~3 s apart (worst 5.2 s) and as little as 1.8 s of lease left, so one lost renewal would have lapsed it. Heartbeats
+        // arrive as network events about every second even there, so the renewal stays near L/3.
+        private int _heartbeatRenewRunning;
+
+        private void OnPeerHeartbeat()
+        {
+            if (_loop == null || _stop.IsCancellationRequested) return;
+            bool due;
+            lock (_sessions) due = IsRenewalDue(Now);
+            if (!due || Interlocked.Exchange(ref _heartbeatRenewRunning, 1) == 1) return;
+            _ = Task.Run(async () =>
+            {
+                try { await RenewAsync(onlyIfDue: true); }
+                catch (Exception) { /* retried on the next heartbeat or tick */ }
+                finally { Volatile.Write(ref _heartbeatRenewRunning, 0); }
+            });
+        }
+
+        // Called under lock(_sessions): we hold a valid lease, are still eligible, and a third of it has passed since the last renewal.
+        private bool IsRenewalDue(long now) =>
+            IsValid(now) && IsMe(_current!.Coordinator) && IsEligible(_deviceKey.PublicKey) && Since(_lastRenewAt) >= LeaseDuration / 3;
+
         private async Task TickAsync()
         {
             bool renew = false, claim = false;
@@ -353,7 +394,7 @@ namespace SpawnDev.Swarm.Coordination
                 if (IsValid(now))
                 {
                     // Renew a lease we hold, every third of its duration, while we are still eligible.
-                    if (IsMe(_current!.Coordinator) && IsEligible(_deviceKey.PublicKey) && Since(_lastRenewAt) >= LeaseDuration / 3) renew = true;
+                    if (IsRenewalDue(now)) renew = true;
                 }
                 else if (IsEligible(_deviceKey.PublicKey))
                 {
@@ -366,7 +407,7 @@ namespace SpawnDev.Swarm.Coordination
                 }
             }
             if (claim) await ClaimAsync();
-            else if (renew) await RenewAsync();
+            else if (renew) await RenewAsync(onlyIfDue: true);
         }
 
         private async Task ClaimAsync()
@@ -393,13 +434,13 @@ namespace SpawnDev.Swarm.Coordination
         }
 
         // Renews the lease this device holds (or was just named in by an override) and sends it on every session.
-        private async Task RenewAsync()
+        private async Task RenewAsync(bool onlyIfDue = false)
         {
-            var lease = await NextRenewalAsync();
+            var lease = await NextRenewalAsync(onlyIfDue);
             if (lease != null) await BroadcastAsync(lease);
         }
 
-        private async Task<SwarmLease?> NextRenewalAsync()
+        private async Task<SwarmLease?> NextRenewalAsync(bool onlyIfDue = false)
         {
             await _gate.WaitAsync();
             try
@@ -408,6 +449,8 @@ namespace SpawnDev.Swarm.Coordination
                 lock (_sessions)
                 {
                     if (!IsValid(Now) || !IsMe(_current!.Coordinator)) return null;
+                    // The tick and a heartbeat may both have seen a renewal due: only the first renews.
+                    if (onlyIfDue && !IsRenewalDue(Now)) return null;
                     cur = _current;
                 }
                 var next = await SwarmLease.CreateSignedAsync(_deviceKey, _verifier.HiveId, cur.Term, cur.Renewal + 1, _deviceKey.PublicKey, (uint)LeaseDuration.TotalMilliseconds);

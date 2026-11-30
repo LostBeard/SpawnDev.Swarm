@@ -138,6 +138,13 @@ namespace SpawnDev.Swarm.Transport
             return true;
         }
 
+        /// <summary>
+        /// Raised on every valid heartbeat received (an echo included), from the receive event. The coordinator runs its renew
+        /// check here as well as on its tick: in a background tab the tick timer is throttled, but the peers' heartbeats keep
+        /// arriving about every second.
+        /// </summary>
+        internal event Action? HeartbeatReceived;
+
         // Test hook: send one heartbeat now (a peer flooding heartbeats).
         internal bool SendHeartbeatNow() => SendHeartbeat(echo: false);
 
@@ -454,6 +461,7 @@ namespace SpawnDev.Swarm.Transport
                     // throttles its timers (worst 1 s-timer gap 2.97 s, PMT Bench.HiddenTabTimers 2026-11-30) but still handles
                     // network events promptly (worst gap between its answers 2.07 s), so the peer keeps hearing it.
                     if (id[0] != EchoMarker && !SuppressHeartbeat && EchoAllowed() && SendHeartbeat(echo: true)) Interlocked.Increment(ref _echoesSent);
+                    try { HeartbeatReceived?.Invoke(); } catch { }
                 }
                 catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); }
                 return;
