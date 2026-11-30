@@ -274,6 +274,30 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// A stored platform key comes back as the same device (PLAN-Swarm 2c, Data): a NON-extractable key handed over through
+        /// <c>SwarmKey.Key</c> and wrapped again with FromKeyAsync has the same public key, signs as that device, and is still
+        /// non-extractable. A public-only key is refused, because a device key must sign.
+        /// </summary>
+        [TestMethod]
+        public async Task Keys_FromKey_StoredKeyRoundTrip()
+        {
+            var original = await Identity.SwarmKey.GenerateAsync(Crypto); // non-extractable, as a device key should be
+            var restored = await Identity.SwarmKey.FromKeyAsync(Crypto, original.Key);
+            Expect(restored.CanSign, "the restored key cannot sign");
+            Expect(restored.PublicKey.SequenceEqual(original.PublicKey), "the restored key has a different public key");
+            var message = System.Text.Encoding.UTF8.GetBytes("lease renewal 12");
+            Expect(await original.VerifyAsync(message, await restored.SignAsync(message)), "the restored key's signature does not verify under the original");
+            Exception? export = null;
+            try { await restored.ExportPrivateKeyAsync(); } catch (Exception ex) { export = ex; }
+            Expect(export != null, "wrapping the stored key made its private key exportable");
+
+            var publicOnly = await Identity.SwarmKey.FromPublicKeyAsync(Crypto, original.PublicKey);
+            Exception? refused = null;
+            try { await Identity.SwarmKey.FromKeyAsync(Crypto, publicOnly.Key); } catch (Exception ex) { refused = ex; }
+            Expect(refused is ArgumentException, $"a public-only key was accepted as a device key ({refused?.GetType().Name ?? "no exception"})");
+        }
+
+        /// <summary>
         /// Test 22. A device key is generated non-extractable (as <see cref="Identity.SwarmKey.GenerateAsync"/> does by default):
         /// exporting its private key must fail. Where the platform cannot enforce that, the test fails with the reason, so the
         /// gap is visible rather than skipped silently.

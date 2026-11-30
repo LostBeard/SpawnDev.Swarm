@@ -29,6 +29,12 @@ namespace SpawnDev.Swarm.Identity
         /// <summary>True when this instance holds the private key and can sign.</summary>
         public bool CanSign { get; }
 
+        /// <summary>
+        /// The platform key itself, so a caller can hand it to key storage (in a browser, a NON-extractable CryptoKey stored as is in
+        /// IndexedDB keeps WebCrypto's protection; exporting it would not). Restore it with <see cref="FromKeyAsync"/>.
+        /// </summary>
+        public PortableEd25519Key Key => _key;
+
         private SwarmKey(IPortableCrypto crypto, PortableEd25519Key key, byte[] publicKey, bool canSign)
         {
             _crypto = crypto;
@@ -80,6 +86,26 @@ namespace SpawnDev.Swarm.Identity
             var probe = System.Text.Encoding.ASCII.GetBytes("SpawnDev.Swarm.SwarmKey.FromPrivateKeyAsync probe");
             if (!await VerifyAsync(crypto, rawPublicKey, probe, await restored.SignAsync(probe)))
                 throw new ArgumentException("The private key does not match the public key.", nameof(privateKeyPkcs8));
+            return restored;
+        }
+
+        /// <summary>
+        /// Wraps a SIGNING platform key that was stored as is (for example a non-extractable browser CryptoKey reloaded from
+        /// IndexedDB). The public key is read from the key itself, and a test signature must verify under it: a key that cannot
+        /// sign (public-only) is refused with <see cref="ArgumentException"/>; use <see cref="FromPublicKeyAsync"/> for those.
+        /// The key is not copied or exported, so a non-extractable key stays non-extractable.
+        /// </summary>
+        public static async Task<SwarmKey> FromKeyAsync(IPortableCrypto crypto, PortableEd25519Key key)
+        {
+            ArgumentNullException.ThrowIfNull(key);
+            var publicKey = RawFromSpki(await crypto.ExportPublicKeySpki(key));
+            var restored = new SwarmKey(crypto, key, publicKey, canSign: true);
+            var probe = System.Text.Encoding.ASCII.GetBytes("SpawnDev.Swarm.SwarmKey.FromKeyAsync probe");
+            byte[] signature;
+            try { signature = await restored.SignAsync(probe); }
+            catch (Exception ex) { throw new ArgumentException("The key cannot sign (no private key); use FromPublicKeyAsync for a public-only key.", nameof(key), ex); }
+            if (!await VerifyAsync(crypto, publicKey, probe, signature))
+                throw new ArgumentException("The key's signature does not verify under its own public key.", nameof(key));
             return restored;
         }
 

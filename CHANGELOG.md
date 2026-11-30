@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `SwarmKey.Key` (the platform key, for key storage) and `SwarmKey.FromKeyAsync(crypto, key)`, which wraps a stored SIGNING key
+  without copying or exporting it, so a non-extractable browser CryptoKey reloaded from IndexedDB stays non-extractable. A test
+  signature must verify under the key's own public key; a public-only key is refused (`ArgumentException`). PLAN-Swarm 2c, asked
+  for by Data. Test `Keys_FromKey_StoredKeyRoundTrip` (desktop + Chrome), red-checked (no probe: a public-only key is accepted;
+  wrong public key: refused).
+
 ## 0.2.9 (2026-11-30)
 
 Additive; interoperates with 0.2.x. On SpawnDev.RTC 2.5.3.
