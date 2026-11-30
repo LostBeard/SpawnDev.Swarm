@@ -38,7 +38,7 @@
 		<!-- The embedded WebTorrent-protocol tracker (UseRtcSignaling) the connector tests signal through.
 		     Sibling RTC checkout when present (as SpawnDev.Swarm itself), else the local-feed package. -->
 		<ProjectReference Include="..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.Server\SpawnDev.RTC.Server.csproj" Condition="Exists('$(MSBuildThisFileDirectory)..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.Server\SpawnDev.RTC.Server.csproj')" />
-		<PackageReference Include="SpawnDev.RTC.Server" Version="2.5.0-local.1" Condition="!Exists('$(MSBuildThisFileDirectory)..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.Server\SpawnDev.RTC.Server.csproj')" />
+		<PackageReference Include="SpawnDev.RTC.Server" Version="2.5.1" Condition="!Exists('$(MSBuildThisFileDirectory)..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.Server\SpawnDev.RTC.Server.csproj')" />
 		<FrameworkReference Include="Microsoft.AspNetCore.App" />
 		
 	</ItemGroup>
