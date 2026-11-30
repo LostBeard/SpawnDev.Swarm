@@ -15,14 +15,48 @@ namespace SpawnDev.Swarm.Pairing
     /// </summary>
     public sealed record PairingInvite(byte[] HiveId, byte[] RootOwnerPublicKey, byte[] Token, long ExpiresAtUnixMs)
     {
-        /// <summary>The canonical bytes to encode in the QR code.</summary>
-        public byte[] ToBytes() => new CanonicalWriter().Tag(PairingTags.Invite).Bytes(HiveId).Bytes(RootOwnerPublicKey).Bytes(Token).I64(ExpiresAtUnixMs).ToArray();
+        /// <summary>Extension tag of <see cref="TrackerUrl"/> (UTF-8).</summary>
+        public const ushort TrackerUrlTag = 1;
 
-        /// <summary>Decodes a scanned invite.</summary>
+        /// <summary>The longest <see cref="TrackerUrl"/>, in UTF-8 bytes, so the invite stays a small QR code.</summary>
+        public const int MaxTrackerUrlBytes = 256;
+
+        /// <summary>
+        /// Where the two devices meet for pairing (a WebTorrent-protocol tracker, e.g. <c>wss://host/announce</c>), or null
+        /// when the app connects them itself. With it, <see cref="PairingHost.ListenAsync"/> and
+        /// <see cref="PairingGuest.JoinViaTrackerAsync"/> meet in a room derived from <see cref="Token"/>. Carried as an
+        /// extension, so an invite without it encodes exactly as before 0.2.9.
+        /// </summary>
+        public string? TrackerUrl { get; init; }
+
+        /// <summary>The canonical bytes to encode in the QR code.</summary>
+        public byte[] ToBytes()
+        {
+            var w = new CanonicalWriter().Tag(PairingTags.Invite).Bytes(HiveId).Bytes(RootOwnerPublicKey).Bytes(Token).I64(ExpiresAtUnixMs);
+            if (TrackerUrl != null)
+            {
+                var url = System.Text.Encoding.UTF8.GetBytes(TrackerUrl);
+                if (url.Length > MaxTrackerUrlBytes) throw new InvalidOperationException($"The tracker URL is {url.Length} bytes; the limit is {MaxTrackerUrlBytes}.");
+                w.Extensions(new[] { new CanonicalExtension(TrackerUrlTag, url) });
+            }
+            return w.ToArray();
+        }
+
+        /// <summary>Decodes a scanned invite. Unknown extension tags are skipped.</summary>
         public static PairingInvite FromBytes(byte[] bytes)
         {
-            var r = new CanonicalReader(bytes, maxLength: 256).ExpectTag(PairingTags.Invite);
+            var r = new CanonicalReader(bytes, maxLength: 1024).ExpectTag(PairingTags.Invite);
             var invite = new PairingInvite(r.Bytes(), r.Bytes(), r.Bytes(), r.I64());
+            if (!r.AtEnd)
+            {
+                foreach (var ext in r.Extensions(maxCount: 8, maxBytes: 512))
+                {
+                    if (ext.Tag != TrackerUrlTag) continue;
+                    if (ext.Value.Length > MaxTrackerUrlBytes) throw new CanonicalFormatException("The invite's tracker URL is too long.");
+                    try { invite = invite with { TrackerUrl = new System.Text.UTF8Encoding(false, true).GetString(ext.Value.Span) }; }
+                    catch (System.Text.DecoderFallbackException) { throw new CanonicalFormatException("The invite's tracker URL is not valid UTF-8."); }
+                }
+            }
             r.End();
             if (invite.HiveId.Length != 32 || invite.RootOwnerPublicKey.Length != 32 || invite.Token.Length != 32) throw new CanonicalFormatException("Invite field sizes are wrong.");
             return invite;
@@ -160,13 +194,33 @@ namespace SpawnDev.Swarm.Pairing
             _verifier = verifier;
         }
 
-        /// <summary>Issues a single-use invite valid for <paramref name="validFor"/>.</summary>
-        public PairingInvite CreateInvite(TimeSpan validFor)
+        /// <summary>
+        /// Issues a single-use invite valid for <paramref name="validFor"/>. Pass <paramref name="trackerUrl"/> so the new device
+        /// can find this one (<see cref="ListenAsync"/>, <see cref="PairingGuest.JoinViaTrackerAsync"/>).
+        /// </summary>
+        public PairingInvite CreateInvite(TimeSpan validFor, string? trackerUrl = null)
         {
             var token = RandomNumberGenerator.GetBytes(32);
             var expires = DateTimeOffset.UtcNow.Add(validFor).ToUnixTimeMilliseconds();
             lock (_tokens) _tokens[Convert.ToHexString(token)] = (expires, false);
-            return new PairingInvite(_verifier.HiveId, _verifier.PinnedRoot, token, expires);
+            return new PairingInvite(_verifier.HiveId, _verifier.PinnedRoot, token, expires) { TrackerUrl = trackerUrl };
+        }
+
+        /// <summary>
+        /// Waits on the invite's tracker for the device that scanned <paramref name="invite"/> (until the invite expires), then
+        /// runs <see cref="AcceptAsync"/> with it. Call it before showing the QR code. The devices meet in a room derived from the
+        /// invite's secret token, so the tracker learns nothing about the hive; only the new device makes an offer, so both sides
+        /// pair on the same connection. The connection is closed when pairing ends.
+        /// </summary>
+        public async Task<PairingResult> ListenAsync(PairingInvite invite, Func<PairingPrompt, Task<bool>> confirm, RTCPeerConnectionConfig? config = null,
+            Action<System.Net.WebSockets.ClientWebSocketOptions>? configureSocket = null, CancellationToken cancellationToken = default)
+        {
+            if (invite.TrackerUrl is not string url) throw new ArgumentException("The invite has no tracker URL.", nameof(invite));
+            var wait = DateTimeOffset.FromUnixTimeMilliseconds(invite.ExpiresAtUnixMs) - DateTimeOffset.UtcNow;
+            if (wait <= TimeSpan.Zero) return new(PairingOutcome.TokenExpired, "the invite has expired", null, null);
+            await using var meeting = await PairingRendezvous.MeetAsync(_crypto, url, invite.Token, makeOffer: false, wait, config, configureSocket, cancellationToken);
+            if (meeting.Channel == null) return new(PairingOutcome.Timeout, "no device joined before the invite expired", null, null);
+            return await AcceptAsync(meeting.Channel, confirm, cancellationToken);
         }
 
         /// <summary>
@@ -253,6 +307,25 @@ namespace SpawnDev.Swarm.Pairing
     /// <summary>The new device's side of pairing.</summary>
     public static class PairingGuest
     {
+        /// <summary>
+        /// Enrolls this device using a scanned <paramref name="invite"/> that carries a <see cref="PairingInvite.TrackerUrl"/>:
+        /// finds the owner device there (<see cref="PairingHost.ListenAsync"/>), then runs <see cref="JoinAsync"/> on that
+        /// connection. <paramref name="timeout"/> (default 2 minutes) covers finding the owner and pairing.
+        /// </summary>
+        public static async Task<(PairingResult Result, RegistryVerifier? Verifier)> JoinViaTrackerAsync(IPortableCrypto crypto, PairingInvite invite, SwarmKey deviceKey, string label,
+            Action<string>? showCode = null, RTCPeerConnectionConfig? config = null, Action<System.Net.WebSockets.ClientWebSocketOptions>? configureSocket = null,
+            TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+        {
+            if (invite.TrackerUrl is not string url) throw new ArgumentException("The invite has no tracker URL.", nameof(invite));
+            var total = timeout ?? TimeSpan.FromMinutes(2);
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            await using var meeting = await PairingRendezvous.MeetAsync(crypto, url, invite.Token, makeOffer: true, total, config, configureSocket, cancellationToken);
+            if (meeting.Channel == null) return (new(PairingOutcome.Timeout, "the owner device was not found on the tracker", null, null), null);
+            var left = total - started.Elapsed;
+            if (left <= TimeSpan.Zero) left = TimeSpan.FromSeconds(1);
+            return await JoinAsync(crypto, invite, deviceKey, label, meeting.Channel, showCode, left, cancellationToken);
+        }
+
         /// <summary>
         /// Enrolls this device using a scanned <paramref name="invite"/>. <paramref name="showCode"/> displays the 6-digit code
         /// for the user to compare with the owner device. On success the returned verifier is pinned to the invite's root and

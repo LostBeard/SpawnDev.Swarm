@@ -139,6 +139,9 @@ namespace SpawnDev.Swarm.Canonical
         /// <summary>Reads an optional value type.</summary>
         public T? OptionalValue<T>(Func<CanonicalReader, T> readValue) where T : struct => Bool() ? readValue(this) : null;
 
+        /// <summary>True when every byte has been read (an optional trailing field, such as an extension list, is absent).</summary>
+        public bool AtEnd => _pos == _data.Length;
+
         /// <summary>Requires that every byte was consumed. Trailing bytes are rejected.</summary>
         public void End()
         {

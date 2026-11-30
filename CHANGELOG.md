@@ -1,7 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.2.9 (2026-11-30)
 
+Additive; interoperates with 0.2.x. On SpawnDev.RTC 2.5.3.
+
+- **Pairing through a tracker.** Before this, `PairingHost.AcceptAsync` / `PairingGuest.JoinAsync` needed a channel the app had
+  made itself: an un-enrolled device had no way to find the owner (PLAN-Swarm's QR listed "signaling info", the invite carried
+  none). Now:
+  - `PairingInvite.TrackerUrl` (extension tag 1, UTF-8, at most 256 bytes); `PairingHost.CreateInvite(validFor, trackerUrl)`.
+    An invite without it encodes exactly as before, so older devices still read it; unknown extension tags are skipped.
+  - `PairingHost.ListenAsync(invite, confirm)` waits on the tracker until the invite expires; `PairingGuest.JoinViaTrackerAsync(...)`
+    finds the owner there. Both meet in a room derived from the invite's secret token (`PairingRendezvous.RoomForTokenAsync`), so
+    the tracker learns nothing about the hive. Only the new device offers, so both pair on one connection.
+  - Tests `Pairing_ViaTracker_DeviceEnrolled` and `Pairing_Invite_TrackerUrlFormat` (desktop + browser), red-checked (the sides in
+    different rooms: never meet; the URL dropped from the bytes: both fail).
+  - Asked for by Lore (SpawnGen desktop app as owner, browser Studio joining by QR).
 - `SwarmCoordinator.DefaultLeaseDuration` (6 s) and a constructor without a lease duration that uses it. 6 s is measured (PLAN-Swarm
   item 3): a browser coordinator in a hidden tab held it for 10 minutes with no lapse, and a desktop crash fails over in about 9 s.
   Test `Lease_DefaultDuration_SixSeconds_ElectsAndFailsOver`, red-checked.

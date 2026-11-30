@@ -83,6 +83,8 @@ Role = Worker | Coordinator | Admin | Owner
 
 The QR code is the out-of-band trust channel, and it has to be scanned physically.
 
+**Signaling info (built in 0.2.9):** the invite's optional `TrackerUrl` (extension tag 1). The owner `PairingHost.ListenAsync`s and the new device `PairingGuest.JoinViaTrackerAsync`s in a tracker room derived from the token (`SHA-256("SpawnDev.Swarm/v1/pair-room" || token)[..20]`), so the tracker sees neither the hive id nor the room of the hive; only the new device offers, so both pair on one connection.
+
 1. The owner device (O) shows a QR code containing `{ HiveId, RootOwnerPub, PairingToken (32 random bytes, single use, expires in minutes), signaling info }`.
 2. The new device (N) scans it, pins `RootOwnerPub`, generates its device key, and connects through signaling.
 3. On that connection, N sends `EnrollRequest { DevicePub_N, Label, TokenProof, Commit_N }`:
