@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.7 (2026-11-30)
+
+On SpawnDev.RTC 2.5.3 (SpawnDev.SIPSorcery 10.0.14). Interoperates with 0.2.0 to 0.2.6.
+
+- **The real cause of 0.2.6's slow desktop sessions was in the fork's DTLS receive**, which polled with a 25 ms sleep, not the SCTP
+  burst settings. Default settings now move 6.6 MB/s on desktop (was 0.23). Idle round trips dropped from ~59 ms to under 10 ms, so
+  heartbeats, leases and requests answer faster too. `X_SctpMaxBurst` tuning is no longer needed for speed (512/1 ms still adds
+  headroom: 16.8 MB/s). See PLAN-Swarm open item 2b.
+
 ## 0.2.6 (2026-11-30)
 
 - **`SwarmLink.ConnectAsync(..., rtcConfig:)`**: the peer connections' config for both ends. On desktop, SIPSorcery's SCTP
