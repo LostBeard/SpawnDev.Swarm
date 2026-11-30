@@ -46,6 +46,9 @@ namespace PlaywrightMultiTest
 
             var clock = Stopwatch.StartNew();
             var arrivals = new List<(double At, uint Seq, string Phase)>();
+            // Ping-pong: the desktop pings every second; the tab answers from its message handler (a network event, not a timer).
+            var pingSent = new Dictionary<uint, double>();
+            var pongs = new List<(double At, double RttMs, string Phase)>();
             string phase = "visible";
             double? closedAt = null; string? closedReason = null;
             var sessionUp = new TaskCompletionSource<SwarmSession>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -57,6 +60,12 @@ namespace PlaywrightMultiTest
                 OnSession = s =>
                 {
                     s.Register(0x300, SwarmRole.Worker, m => { lock (arrivals) arrivals.Add((clock.Elapsed.TotalMilliseconds, BitConverter.ToUInt32(m.Payload, 0), phase)); return Task.CompletedTask; });
+                    s.Register(0x302, SwarmRole.Worker, m =>
+                    {
+                        var now = clock.Elapsed.TotalMilliseconds; var seq = BitConverter.ToUInt32(m.Payload, 0);
+                        lock (pongs) if (pingSent.Remove(seq, out var sent)) pongs.Add((now, now - sent, phase));
+                        return Task.CompletedTask;
+                    });
                     s.Start();
                     _ = s.Closed.ContinueWith(t => { closedAt = clock.Elapsed.TotalMilliseconds; closedReason = $"{t.Result} {s.CloseDetail}"; });
                     sessionUp.TrySetResult(s);
@@ -74,7 +83,26 @@ namespace PlaywrightMultiTest
             using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{DevToolsPort}/") };
             try
             {
-                await sessionUp.Task.WaitAsync(TimeSpan.FromSeconds(120));
+                var session = await sessionUp.Task.WaitAsync(TimeSpan.FromSeconds(120));
+                using var stopPings = new CancellationTokenSource();
+                _ = Task.Run(async () =>
+                {
+                    uint seq = 0;
+                    while (!stopPings.IsCancellationRequested && !session.Closed.IsCompleted)
+                    {
+                        try { await Task.Delay(1000, stopPings.Token); } catch (OperationCanceledException) { return; }
+                        var n = ++seq;
+                        lock (pongs) pingSent[n] = clock.Elapsed.TotalMilliseconds;
+                        var sendStart = clock.Elapsed.TotalMilliseconds;
+                        // Diagnose the first run, where the pinger stopped after ~27 pings with one ping sent and never
+                        // answered: log ANY exception (a non-InvalidOperation one would fault this task silently) and slow sends.
+                        var send = session.SendAsync(0x301, BitConverter.GetBytes(n));
+                        while (await Task.WhenAny(send, Task.Delay(2000)) != send)
+                            ProjectRunner.LogStatus($"[Bench.HiddenTab] ping {n} SendAsync still pending after {clock.Elapsed.TotalMilliseconds - sendStart:0} ms (session closed: {session.Closed.IsCompleted})");
+                        try { await send; }
+                        catch (Exception ex) { ProjectRunner.LogStatus($"[Bench.HiddenTab] pinger stopped at ping {n}: {ex.GetType().Name}: {ex.Message}"); return; }
+                    }
+                });
                 var bench = await FindTargetAsync(http, "bench-hidden");
                 ProjectRunner.LogStatus($"[Bench.HiddenTab] session up (plain Chrome pid {chrome.Id}); visible {visible.TotalSeconds:0} s, background {hidden.TotalSeconds:0} s, visible {visibleAgain.TotalSeconds:0} s");
                 var v0 = await VisibilityAsync(bench.Ws);
@@ -94,7 +122,10 @@ namespace PlaywrightMultiTest
 
                 phase = "visible-again";
                 (await http.GetAsync($"json/activate/{bench.Id}")).EnsureSuccessStatusCode();
+                await Task.Delay(1000);
+                ProjectRunner.LogStatus($"[Bench.HiddenTab] after activate: {await VisibilityAsync(bench.Ws)}");
                 await Task.Delay(visibleAgain);
+                stopPings.Cancel();
             }
             finally
             {
@@ -109,6 +140,10 @@ namespace PlaywrightMultiTest
             lock (arrivals) a = arrivals.ToList();
             var gaps = a.Zip(a.Skip(1), (x, y) => (Gap: y.At - x.At, y.Phase, y.At)).ToList();
             var hiddenStart = a.FirstOrDefault(x => x.Phase == "hidden").At;
+            List<(double At, double RttMs, string Phase)> pp; int pingSentCount;
+            lock (pongs) { pp = pongs.ToList(); pingSentCount = pingSent.Count; }
+            object PongSumm(string ph, Func<(double At, double RttMs, string Phase), double> f) => Summ(pp.Where(x => x.Phase == ph).Select(f));
+            IEnumerable<double> PongGaps(string ph) { var x = pp.Where(y => y.Phase == ph).ToList(); return x.Zip(x.Skip(1), (u, v) => v.At - u.At); }
             object Summ(IEnumerable<double> g) { var s = g.OrderBy(x => x).ToArray(); return s.Length == 0 ? new { n = 0 } : new { n = s.Length, median = Math.Round(s[s.Length / 2]), p95 = Math.Round(s[Math.Min(s.Length - 1, (int)(s.Length * 0.95))]), max = Math.Round(s[^1]) }; }
             var report = new
             {
@@ -118,6 +153,11 @@ namespace PlaywrightMultiTest
                     .Select(g => new { minute = g.Key, ticks = g.Count(), maxGapMs = Math.Round(g.Max(x => x.Gap)) }).ToList(),
                 visibleAgain = Summ(gaps.Where(g => g.Phase == "visible-again").Select(g => g.Gap)),
                 ticks = a.Count,
+                pongRttVisible = PongSumm("visible", p => p.RttMs),
+                pongRttHidden = PongSumm("hidden", p => p.RttMs),
+                pongGapHidden = Summ(PongGaps("hidden")),
+                pongGapVisibleAgain = Summ(PongGaps("visible-again")),
+                pingsUnanswered = pingSentCount,
                 sessionClosedAtMs = closedAt,
                 sessionClosedReason = closedReason,
             };

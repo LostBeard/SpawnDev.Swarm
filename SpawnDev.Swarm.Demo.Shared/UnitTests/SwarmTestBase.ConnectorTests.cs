@@ -15,6 +15,45 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         /// <summary>The tracker socket's options on this lane (the desktop lane pins the test server's certificate).</summary>
         protected virtual Action<System.Net.WebSockets.ClientWebSocketOptions>? TrackerSocketOptions => null;
 
+        /// <summary>
+        /// Two connected devices stay connected: over 25 s, past several of the test tracker's 5 s re-announces, each side keeps
+        /// exactly ONE session to the other and it never closes. Found by the hidden-tab bench (2026-11-29): the first session
+        /// closed ChannelClosed ~27 s after it came up while a second one to the same peer took over, so anything holding the
+        /// first session (Hive's binding) would lose it. No test held a connector session that long.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Connector_LongLivedSession_StaysSingleAndOpen()
+        {
+            var s = await NewSwarmAsync();
+            var a = await SwarmKey.GenerateAsync(Crypto);
+            var b = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await RegistryAsync(s, 1, new[] { Member(a.PublicKey), Member(b.PublicKey) });
+            var aSessions = new List<SwarmSession>(); var bSessions = new List<SwarmSession>();
+            var events = new List<string>();
+            var started = DateTime.UtcNow;
+            void Log(string e) { lock (events) events.Add($"{(DateTime.UtcNow - started).TotalSeconds:F1}s {e}"); }
+            Func<SwarmSession, Task> Track(string who, List<SwarmSession> list) => ses =>
+            {
+                ses.Start();
+                int n; lock (list) { list.Add(ses); n = list.Count; }
+                Log($"{who} session #{n} up");
+                _ = ses.Closed.ContinueWith(t => Log($"{who} session #{n} closed {t.Result} {ses.CloseDetail}"));
+                return Task.CompletedTask;
+            };
+            await using var ca = new SwarmConnector(Crypto, a, await PairedVerifierAsync(s, reg), TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track("A", aSessions) };
+            await using var cb = new SwarmConnector(Crypto, b, await PairedVerifierAsync(s, reg), TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track("B", bSessions) };
+            await ca.StartAsync();
+            await cb.StartAsync();
+            await WaitForAsync(() => { lock (aSessions) lock (bSessions) return aSessions.Count > 0 && bSessions.Count > 0; }, 45000, "both sessions");
+            await Task.Delay(TimeSpan.FromSeconds(25));
+            string Timeline() { lock (events) return string.Join(" | ", events); }
+            lock (aSessions) lock (bSessions)
+            {
+                Expect(aSessions.Count == 1 && bSessions.Count == 1, $"expected one session per side, got A {aSessions.Count}, B {bSessions.Count}: {Timeline()}");
+                Expect(!aSessions[0].Closed.IsCompleted && !bSessions[0].Closed.IsCompleted, $"the session closed: {Timeline()}");
+            }
+        }
+
         /// <summary>Two enrolled devices meet through the tracker; each gets one authenticated session for the other, and a message crosses.</summary>
         [TestMethod(Timeout = 90_000)]
         public async Task Connector_TwoDevices_GetSessions()

@@ -54,8 +54,16 @@
         catch (Exception ex) { State = "error " + ex.Message; }
     }
 
+    /// <summary>Desktop ping (payload: u32 sequence); answered at once with a <see cref="PongType"/> carrying the same bytes.</summary>
+    public const ushort PingType = 0x301;
+    /// <summary>The tab's immediate answer to a ping: driven by the network event, not by a timer.</summary>
+    public const ushort PongType = 0x302;
+
     Task OnSessionAsync(SwarmSession session)
     {
+        // Event-driven answer: measures whether a background tab still handles incoming messages promptly even though its
+        // timers are throttled (if so, an answered heartbeat can carry a hidden tab's liveness).
+        session.Register(PingType, SwarmRole.Worker, m => session.SendAsync(PongType, m.Payload));
         session.Start();
         State = "session";
         _ = session.Closed.ContinueWith(t => { State = "closed:" + t.Result; InvokeAsync(StateHasChanged); });

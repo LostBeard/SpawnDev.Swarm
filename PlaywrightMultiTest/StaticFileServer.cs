@@ -95,7 +95,8 @@ namespace PlaywrightMultiTest
 
                 // WebTorrent-protocol tracker for the SwarmConnector tests (SpawnDev.RTC.Server).
                 app.UseWebSockets();
-                app.UseRtcSignaling("/announce");
+                // Re-announce every 5 s (production default 30 s) so Connector_LongLivedSession spans several re-announces quickly.
+                app.UseRtcSignaling("/announce", new SpawnDev.RTC.Server.TrackerServerOptions { AnnounceIntervalSeconds = 5 });
 
                 // Bench.HiddenTabTimers: the bench page posts its device public key (hex) and gets back what it needs to join.
                 // 404 unless a bench has set BenchEnroll.

@@ -153,6 +153,10 @@ namespace SpawnDev.Swarm.Transport
             var result = await new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout }.RunAsync(ctl);
             if (!result.Succeeded) { Fail(state, result); return; }
             var session = new SwarmSession(result.PeerDevicePublicKey!, _verifier, ctl, state.Bulk!);
+            // When the session ends (PeerUnresponsive, revoked, closed), end its connection too. SpawnDev.RTC's room handler
+            // keeps a CONNECTED connection against duplicate offers from the same peer (RTC 2.5.1), so a dead session's
+            // still-connected peer connection would otherwise block that peer from reconnecting until ICE gives up (~17.5 s).
+            _ = session.Closed.ContinueWith(_ => { try { state.Pc.Close(); } catch { } }, TaskScheduler.Default);
             if (OnSession != null) await OnSession(session);
         }
 
