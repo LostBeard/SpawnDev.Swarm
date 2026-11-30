@@ -124,6 +124,23 @@ namespace SpawnDev.Swarm.Transport
         internal int EchoesSent => Volatile.Read(ref _echoesSent);
         private int _echoesSent;
 
+        // At most one echo per HeartbeatInterval / 2 (Data's review, 2026-11-30): otherwise the PEER decides how often this side
+        // transmits, and an authenticated but misbehaving peer sending heartbeats at line rate would get one echo each, costing a
+        // background tab CPU and battery. One echo per peer beat is all liveness needs.
+        private long _lastEchoTimestamp;
+        private bool _echoedOnce;
+
+        private bool EchoAllowed()
+        {
+            if (_echoedOnce && TimeProvider.GetElapsedTime(_lastEchoTimestamp) < HeartbeatInterval / 2) return false;
+            _echoedOnce = true;
+            _lastEchoTimestamp = TimeProvider.GetTimestamp();
+            return true;
+        }
+
+        // Test hook: send one heartbeat now (a peer flooding heartbeats).
+        internal bool SendHeartbeatNow() => SendHeartbeat(echo: false);
+
         private long _lastHeard;
         private Task? _heartbeat;
 
@@ -436,7 +453,7 @@ namespace SpawnDev.Swarm.Transport
                     // Answer the peer's heartbeat at once, from this receive event rather than a timer: a background browser tab
                     // throttles its timers (worst 1 s-timer gap 2.97 s, PMT Bench.HiddenTabTimers 2026-11-30) but still handles
                     // network events promptly (worst gap between its answers 2.07 s), so the peer keeps hearing it.
-                    if (id[0] != EchoMarker && !SuppressHeartbeat && SendHeartbeat(echo: true)) Interlocked.Increment(ref _echoesSent);
+                    if (id[0] != EchoMarker && !SuppressHeartbeat && EchoAllowed() && SendHeartbeat(echo: true)) Interlocked.Increment(ref _echoesSent);
                 }
                 catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); }
                 return;

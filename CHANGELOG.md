@@ -1,13 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 (2026-11-30)
+
+On SpawnDev.RTC 2.5.2. Interoperates with 0.2.0 and 0.2.1 (same handshake version).
 
 - **Heartbeat echo.** A session answers each heartbeat it receives at once with a marked heartbeat, and never answers a marked
   one. A background browser tab throttles its timers (1 s timer: worst gap 2.97 s over 10 hidden minutes, a dedicated Worker's
   timer 2.81 s) but still handles network events promptly (worst gap between its answers to the peer's pings 2.07 s, round trip
   25 ms median; PMT `Bench.HiddenTabTimers` with `PMT_BENCH=1`, one machine, Chrome 158). Wire-compatible: 0.2.0 / 0.2.1 check
   only a heartbeat id's length, so they take an echo as an ordinary heartbeat and never send one. The default stays 6 beats
-  while non-echoing peers may be present. Test `Session_TimerStarvedPeer_EchoesKeepOpen`.
+  while non-echoing peers may be present. Echoes are capped at one per half heartbeat interval per session (Data's review: the
+  peer must not decide how often this side transmits). Tests `Session_TimerStarvedPeer_EchoesKeepOpen`,
+  `Session_HeartbeatFlood_EchoesCapped`.
+- Crash detection measured on a clean build: 6.98 s median at the default 6 beats, 3.97 s at 3 beats (`DemoConsole
+  bench-reconnect`, `SWARM_BENCH_BEATS`).
 
 - **`SwarmConnector.HeartbeatInterval` and `SwarmConnector.MissedBeatsBeforeClose`**, passed to every session the connector
   creates. The session's settings are init-only and the connector creates the sessions, so a connector user could not change

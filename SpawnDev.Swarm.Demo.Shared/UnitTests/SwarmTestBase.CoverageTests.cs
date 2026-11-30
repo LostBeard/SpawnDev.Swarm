@@ -180,6 +180,29 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             Expect(p.B.EchoesSent == 0, $"B answered {p.B.EchoesSent} echoes: an echo must never be answered");
         }
 
+        /// <summary>
+        /// A peer that floods heartbeats does not decide how often this side transmits: B sends 300 heartbeats as fast as it can,
+        /// and A echoes at most one per half heartbeat interval (Data's review: a misbehaving authenticated peer would otherwise
+        /// get one echo per beat at line rate, costing a background tab CPU and battery). The session stays open.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_HeartbeatFlood_EchoesCapped()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.A.Start(); p.B.Start();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var sent = 0;
+            for (int i = 0; i < 300; i++) if (p.B.SendHeartbeatNow()) sent++;
+            await Task.Delay(1500);
+            var window = sw.Elapsed;
+            // B's own timer adds about one beat per second; the cap allows one echo per half interval, plus the first.
+            var allowed = (int)(window / (p.A.HeartbeatInterval / 2)) + 2;
+            Expect(sent >= 250, $"B sent only {sent} of 300 heartbeats; the flood did not happen");
+            Expect(p.A.EchoesSent <= allowed, $"A echoed {p.A.EchoesSent} heartbeats in {window.TotalMilliseconds:0} ms; the cap allows {allowed}");
+            Expect(p.A.EchoesSent >= 1, "A never echoed");
+            Expect(!p.A.Closed.IsCompleted && !p.B.Closed.IsCompleted, $"the session closed: A {p.A.CloseDetail}, B {p.B.CloseDetail}");
+        }
+
         /// <summary>An idle but healthy pair stays open well past the silence limit: the heartbeats alone keep it alive.</summary>
         [TestMethod(Timeout = 60_000)]
         public async Task Session_IdlePair_HeartbeatsKeepOpen()
