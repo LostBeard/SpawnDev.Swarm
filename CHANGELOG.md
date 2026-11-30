@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.8 (2026-11-30)
+
+Additive; interoperates with 0.2.x. On SpawnDev.RTC 2.5.3.
+
+- **Persistent device keys.** `SwarmKey.ExportPrivateKeyAsync()` returns the PKCS#8 private key of a key generated with
+  `extractable: true`, and `SwarmKey.FromPrivateKeyAsync(crypto, pkcs8, rawPublicKey)` restores it as a signing key. The restore
+  signs a probe and verifies it under the public key, so a private key paired with the wrong public key is refused with
+  `ArgumentException` instead of producing signatures every peer rejects. Before this a process could only enrol a fresh key
+  each run (Data, SpawnDev.AI multi-machine Hive gate). Test `Keys_PrivateKey_ExportImportRoundTrip` (desktop + browser),
+  red-checked both ways (match check removed; private bytes ignored).
+
 ## 0.2.7 (2026-11-30)
 
 On SpawnDev.RTC 2.5.3 (SpawnDev.SIPSorcery 10.0.14). Interoperates with 0.2.0 to 0.2.6.

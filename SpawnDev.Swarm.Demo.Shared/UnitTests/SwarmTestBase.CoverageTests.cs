@@ -244,6 +244,36 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// A device key survives a restart: an extractable key exported with ExportPrivateKeyAsync and restored with
+        /// FromPrivateKeyAsync signs as the same identity (both signatures verify under the original public key, and the restored
+        /// key's signature verifies under the original key object). A private key paired with someone else's public key is refused.
+        /// </summary>
+        [TestMethod]
+        public async Task Keys_PrivateKey_ExportImportRoundTrip()
+        {
+            var original = await Identity.SwarmKey.GenerateAsync(Crypto, extractable: true);
+            var pkcs8 = await original.ExportPrivateKeyAsync();
+            var restored = await Identity.SwarmKey.FromPrivateKeyAsync(Crypto, pkcs8, original.PublicKey);
+            Expect(restored.CanSign, "the restored key cannot sign");
+            Expect(restored.PublicKey.SequenceEqual(original.PublicKey), "the restored key has a different public key");
+            var message = System.Text.Encoding.UTF8.GetBytes("enrol device 7");
+            var sig = await restored.SignAsync(message);
+            Expect(await original.VerifyAsync(message, sig), "a signature from the restored key does not verify under the original key");
+            Expect(await Identity.SwarmKey.VerifyAsync(Crypto, original.PublicKey, message, sig), "a signature from the restored key does not verify under the raw public key");
+
+            var other = await Identity.SwarmKey.GenerateAsync(Crypto, extractable: true);
+            Exception? mismatch = null;
+            try { await Identity.SwarmKey.FromPrivateKeyAsync(Crypto, await other.ExportPrivateKeyAsync(), original.PublicKey); }
+            catch (Exception ex) { mismatch = ex; }
+            Expect(mismatch is ArgumentException, $"a private key paired with another device's public key was accepted ({mismatch?.GetType().Name ?? "no exception"})");
+
+            var publicOnly = await Identity.SwarmKey.FromPublicKeyAsync(Crypto, original.PublicKey);
+            Exception? noPrivate = null;
+            try { await publicOnly.ExportPrivateKeyAsync(); } catch (Exception ex) { noPrivate = ex; }
+            Expect(noPrivate is InvalidOperationException, "a public-only key exported a private key");
+        }
+
+        /// <summary>
         /// Test 22. A device key is generated non-extractable (as <see cref="Identity.SwarmKey.GenerateAsync"/> does by default):
         /// exporting its private key must fail. Where the platform cannot enforce that, the test fails with the reason, so the
         /// gap is visible rather than skipped silently.

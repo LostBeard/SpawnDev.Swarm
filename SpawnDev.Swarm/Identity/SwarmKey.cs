@@ -53,6 +53,34 @@ namespace SpawnDev.Swarm.Identity
             return new SwarmKey(crypto, key, (byte[])rawPublicKey.Clone(), canSign: false);
         }
 
+        /// <summary>
+        /// Exports the private key as PKCS#8, so a device can keep one identity across runs (store it as a secret; anyone holding it
+        /// is that device). Only a key generated or imported with <c>extractable: true</c> can be exported; the platform refuses
+        /// otherwise. Pair it with <see cref="PublicKey"/> and restore with <see cref="FromPrivateKeyAsync"/>.
+        /// </summary>
+        public Task<byte[]> ExportPrivateKeyAsync()
+        {
+            if (!CanSign) throw new InvalidOperationException("This key is public-only and has no private key to export.");
+            return _crypto.ExportPrivateKeyPkcs8(_key);
+        }
+
+        /// <summary>
+        /// Restores a signing key from its PKCS#8 private key (<see cref="ExportPrivateKeyAsync"/>) and raw 32-byte public key. A
+        /// test signature is checked against <paramref name="rawPublicKey"/>, so a private key that does not belong to that public
+        /// key is refused here (<see cref="ArgumentException"/>) instead of producing signatures every peer rejects.
+        /// </summary>
+        public static async Task<SwarmKey> FromPrivateKeyAsync(IPortableCrypto crypto, byte[] privateKeyPkcs8, byte[] rawPublicKey, bool extractable = false)
+        {
+            if (rawPublicKey is not { Length: 32 }) throw new ArgumentException("An Ed25519 public key is 32 bytes.", nameof(rawPublicKey));
+            if (privateKeyPkcs8 is not { Length: > 0 }) throw new ArgumentException("The PKCS#8 private key is empty.", nameof(privateKeyPkcs8));
+            var key = await crypto.ImportEd25519Key(SpkiFromRaw(rawPublicKey), privateKeyPkcs8, extractable);
+            var restored = new SwarmKey(crypto, key, (byte[])rawPublicKey.Clone(), canSign: true);
+            var probe = System.Text.Encoding.ASCII.GetBytes("SpawnDev.Swarm.SwarmKey.FromPrivateKeyAsync probe");
+            if (!await VerifyAsync(crypto, rawPublicKey, probe, await restored.SignAsync(probe)))
+                throw new ArgumentException("The private key does not match the public key.", nameof(privateKeyPkcs8));
+            return restored;
+        }
+
         /// <summary>Signs canonical bytes.</summary>
         public Task<byte[]> SignAsync(byte[] canonicalBytes)
         {
