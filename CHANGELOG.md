@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.13 (2026-12-01)
+
+On SpawnDev.RTC 2.5.8 (SpawnDev.SIPSorcery 10.0.17). Interoperates with 0.2.x.
+
+- **Security: a revoked root can no longer rotate the pin.** `RegistryVerifier.AcceptRootRotationAsync` checked the hive, the
+  sequence, that OldRoot was the pinned root and the signature, but never the current registry's revocations. So after a
+  co-owner revoked a stolen root key, the thief could sign a rotation to a key of its own. That key then signed registries as
+  the root, which undid the revocation and took over the hive. Now a rotation is refused (`SignerRevoked`) when the current
+  registry revokes the pinned root or the new root. Found by Data while reviewing Lore's co-owner recovery design.
+  - Test `RootRotation_RefusedOnceTheRootIsRevoked`. Red-checked: without the check, the revoked root's rotation is Accepted.
+- RTC 2.5.8: the tracker client Swarm signals through serializes its sends (parallel announces could collide on the socket),
+  re-announces on reconnect, and waits for a connecting socket. Its TURN server relays between its own allocations.
+
 ## 0.2.12 (2026-12-01)
 
 On SpawnDev.RTC 2.5.4 (SpawnDev.SIPSorcery 10.0.15) and SpawnDev.SpawnJS.Cryptography 2.2.1 (2.2.0's DLL carried assembly

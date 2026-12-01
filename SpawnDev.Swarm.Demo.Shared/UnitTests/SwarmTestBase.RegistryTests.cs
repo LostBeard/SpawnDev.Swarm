@@ -238,6 +238,42 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// A root revoked in the current registry cannot rotate the pin (Data, 2026-12-01): a co-owner revokes a stolen root key,
+        /// and the thief's rotation to a key of its own is refused, so the thief's key never signs as root. The pin also never
+        /// moves to a key the current registry revokes.
+        /// </summary>
+        [TestMethod]
+        public async Task RootRotation_RefusedOnceTheRootIsRevoked()
+        {
+            var h = await NewHiveAsync();
+            var coOwner = await SwarmKey.GenerateAsync(Crypto);
+            var thief = await SwarmKey.GenerateAsync(Crypto);
+            var r1 = await SwarmRegistry.CreateSignedAsync(h.Root, h.HiveId, 1, Array.Empty<SwarmMember>(), new[] { Owner(h.Root), Owner(coOwner) }, NoRevocations);
+            await ExpectDecision(h.Device, r1.ToWire(), RegistryDecision.Accepted, "root adds a co-owner");
+            var r2 = await SwarmRegistry.CreateSignedAsync(coOwner, h.HiveId, 2, Array.Empty<SwarmMember>(), new[] { Owner(h.Root), Owner(coOwner) },
+                new[] { new SwarmRevocation(h.Root.PublicKey, 2, "stolen") });
+            await ExpectDecision(h.Device, r2.ToWire(), RegistryDecision.Accepted, "co-owner revokes the stolen root");
+
+            var takeover = await RootRotation.CreateSignedAsync(h.Root, h.HiveId, thief.PublicKey, 1);
+            var r = await h.Device.AcceptRootRotationAsync(takeover.ToWire());
+            Expect(r == RegistryDecision.SignerRevoked, $"rotation signed by the revoked root: expected SignerRevoked, got {r}");
+            Expect(h.Device.PinnedRoot.AsSpan().SequenceEqual(h.Root.PublicKey), "a refused rotation changed the pin");
+            var fromThief = await SwarmRegistry.CreateSignedAsync(thief, h.HiveId, 3, Array.Empty<SwarmMember>(), new[] { Owner(thief) },
+                new[] { new SwarmRevocation(coOwner.PublicKey, 3, "takeover") });
+            await ExpectDecision(h.Device, fromThief.ToWire(), RegistryDecision.SignerNotAuthorized, "the thief's key signs a registry");
+
+            // The pin never moves to a revoked key, even when the current root (not revoked) signs the rotation.
+            var h2 = await NewHiveAsync();
+            var revokedKey = await SwarmKey.GenerateAsync(Crypto);
+            var q1 = await SwarmRegistry.CreateSignedAsync(h2.Root, h2.HiveId, 1, Array.Empty<SwarmMember>(), new[] { Owner(h2.Root) },
+                new[] { new SwarmRevocation(revokedKey.PublicKey, 1, "lost") });
+            await ExpectDecision(h2.Device, q1.ToWire(), RegistryDecision.Accepted, "registry revoking a key");
+            r = await h2.Device.AcceptRootRotationAsync((await RootRotation.CreateSignedAsync(h2.Root, h2.HiveId, revokedKey.PublicKey, 1)).ToWire());
+            Expect(r == RegistryDecision.SignerRevoked, $"rotation to a revoked key: expected SignerRevoked, got {r}");
+            Expect(h2.Device.PinnedRoot.AsSpan().SequenceEqual(h2.Root.PublicKey), "the pin moved to a revoked key");
+        }
+
+        /// <summary>
         /// The pin changes only through a rotation signed by the current root that names it as the old root. After a
         /// rotation, the new root signs registries and the old root no longer counts as root.
         /// </summary>

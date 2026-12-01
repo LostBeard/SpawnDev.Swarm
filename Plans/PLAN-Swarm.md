@@ -78,6 +78,72 @@ Role = Worker | Coordinator | Admin | Owner
 - **Role lookups** (`HasRole`) read only the current verified registry.
 - **When a member is revoked**, any open connection authenticated as it is closed the moment the new registry verifies.
 - **Admins** can request changes. Only an owner signs a registry, so admin authority is "ask an owner device to sign" (owner devices may auto-sign admin requests within policy).
+- **Revoked roots (0.2.13, Data, 2026-12-01):** `AcceptRootRotationAsync` refuses a rotation (`SignerRevoked`) when the current registry revokes the pinned root or the new root. Before, a revoked (stolen) root key could rotate the pin to a key of its own and undo the revocation.
+
+### Owner takeover (co-owner recovery): DESIGN, approved by Lore and reviewed by Data 2026-12-01 (Seven; asked by Lore, hardened by Data; NOT BUILT)
+
+**Why:** SpawnGen hives created in a browser have a non-extractable root key in IndexedDB. If that browser's data is cleared or the device is lost, the hive can never change again, because a rotation needs the old root's signature. Lore's model: the root lists other owner devices in `Owners` as standby roots, and only the current root ever signs ordinary registries. Recovery is one action, "take over as owner": a co-owner rotates the root to its own device key, then signs the next registry as root and revokes the lost device.
+
+**Today:** a co-owner already passes registry rule 3 (`Registry_Accepts_SecondListedOwner`). But a verifier with no current registry accepts only the pinned root, and two real paths build one: a pairing guest (`SwarmPairing`, pinned from the invite) and Hive's restore (`HiveMember` re-verifies the kept registry against `HiveMembership.RootPublicKey`). So without a pin change, co-owner signing only works until something pairs or restarts.
+
+**Rotation record v2** (new domain tag; v1 records stay valid for root-signed rotations):
+`{ HiveId, OldRoot, NewRoot, Seq, Signer, AuthRegistrySeq }`, signed by `Signer`. `AuthRegistrySeq` is the seq of the signer's current registry when it signed. It binds the rotation to the registry that authorised it (Data, point 4).
+
+**Accepting a rotation** (all must hold):
+1. `HiveId` matches, `OldRoot` is the pinned root, and `Seq` is greater than the last accepted rotation's.
+2. Either a **root rotation**: `Signer == OldRoot`, and the current registry does not revoke `OldRoot` (0.2.13).
+3. Or a **takeover**: `Signer == NewRoot` (a co-owner can only promote ITSELF; Lore's flow, and narrower is safer). `AuthRegistrySeq <= Current.Seq`, and `Signer` is an active, unrevoked owner in the CURRENT registry. If the current registry is older than `AuthRegistrySeq`, the answer is `NeedRegistry`, and sync supplies that registry first. A newer registry that revokes the signer therefore also defeats its takeover (Data, point 4).
+4. `NewRoot` is not revoked in the current registry (0.2.13).
+5. The signature verifies with `Signer`.
+
+**Atomic takeover (Data, point 1):** once a takeover is accepted, the verifier treats the OLD root as revoked, for registries and rotations alike. It stays that way until a registry signed by the new root lists it as an active owner again. Without this, between the takeover and the new root's first registry, a thief holding the old root key is still an active owner, so it could take over straight back (ping-pong). Red test: takeover, then a rotation signed by the old root, is refused.
+
+**Forks (Data, point 2):** a thief with the old root key and the real co-owner can each sign a valid rotation from the same `OldRoot` before either reaches everyone. There is no safe automatic winner, so:
+- **The fork check runs FIRST (Data, review gap 1):** before rule 1. After a rotation out of root A is accepted the pin has moved, so rule 1 alone would refuse a rival from A as `SignerNotAuthorized` and nobody would notice. A rotation whose `OldRoot` is ANY root in the verifier's chain, and that differs from the rotation it accepted out of that root, goes to the conflict check.
+- **Only a fully valid rival raises a conflict (Data, review gap 2):** otherwise junk "rotations from A" would freeze a hive for free. The rival must be valid against the trust state AS OF root A: signed by A itself, or a takeover by an owner active in A's era under its `AuthRegistrySeq`. The chain therefore keeps that era's registry. A forged or badly signed rival is refused with NO conflict (red test). A real holder of the old root key can still force a conflict, and should: a stolen root freezes the hive loudly.
+- the verifier keeps the first;
+- a second, different valid rotation from the same `OldRoot` raises `RotationConflict(first, second)` and returns `Conflict`, never re-pinning;
+- the conflict is persisted with the trust state, so a restart cannot silently forget it and trust whichever rotation it reloads (Data, add a);
+- Hive surfaces it; SpawnGen shows "conflicting takeover" and stops trusting registry changes until an owner resolves it.
+**Resolving a conflict (Lore, 2026-12-01):** the app calls an explicit `ResolveConflict(rotation)`, and only after a person chooses on THAT device.
+- In a personal hive every device belongs to the same person. Workers cannot tell the rotations apart, but the person can.
+- SpawnGen lists both contenders, each with a code derived from its `NewRoot`. The device that really took over shows its own code, so the person picks the matching one on each device.
+- **The code is computed in Swarm, not by apps (Data):** `RotationConflict` exposes each contender's `ComparisonCode`: 16 base32 characters of SHA-256 over `NewRoot` under its own domain tag (~80 bits), shown in groups of 4. A short code could be ground: an attacker generates keys until one's code matches the real owner's. 80 bits makes that impractical. `ResolveConflict` refuses when the two contenders' codes are equal; then only a full-fingerprint compare or re-pairing can resolve it. Test: equal codes are refused.
+- `ResolveConflict` re-pins to the chosen rotation, records the losing one as refused, persists both in the trust state, and raises `ConflictResolved` (so the app can show "resolved by the owner at T").
+- The winning root's next registry revokes the losing `NewRoot`.
+- A thief cannot resolve on someone else's device without that device in hand.
+- **Workers (Lore and Data differ; Swarm stays neutral):** `ResolveConflict` works on any device and always needs the person's choice ON that device. Whether a WORKER offers it is app policy. Lore: yes, in a personal hive the person holding the worker is the owner. Data: workers stay frozen until they re-pair from an invite issued by the winner. Either way a resolution only ever affects the device it is made on. No quorum scheme: with two owners and one key stolen it cannot work (Data).
+- Re-pairing stays the fallback for a device nobody can reach.
+- While conflicted, the verifier accepts no registry from either contender, including after a restore.
+
+**Sync (Data, point 3):** handshake version 3. The `Hello` format is unchanged, so a v2 peer can still parse it. A v3 side refuses a v2 peer with `Reject(VersionTooOld)`, so the old peer sees a clean refusal, not `Malformed` (a test covers it; Data, add b). The refusal is surfaced as a typed failure the app can catch, in both directions: "this device needs an update" on the old side, "the peer needs an update" on the new side. SpawnGen's Studio is a cached PWA, so the old side must be able to say so (Lore). After Hello, v3 peers exchange their rotation seqs. The side with more rotations sends, for each rotation the other lacks, in order:
+- the registry that authorised it, when the receiver's current registry is older than its `AuthRegistrySeq`;
+- then the rotation.
+After that, the newer registry as today.
+- **Diverged chains (Data, review gap 3):** if each side accepted a different rotation out of the same root, the receiver gets a valid rival. That is the conflict path above, raised on BOTH sides (test: two members that each accepted a different takeover, then meet).
+- **NeedRegistry (Data, review gap 4):** a rotation answered `NeedRegistry` is held and re-evaluated when sync delivers that registry. The pending set is bounded (one per `OldRoot`), so a peer cannot grow it. The verifier keeps its rotation chain, with each rotation's authorising registry, to serve this. New pairings pin the CURRENT root from the invite, so they never need the chain.
+
+**Restore:** the verifier exports its trust state: pin, rotation chain, conflicts, and the registries needed to re-verify the current one from the pin. In Lore's model that is just the current registry, because it is root-signed. A co-owner-signed current registry also needs the last root-signed registry before it, and this closes the same gap for co-owner registries today. Hive keeps it through a sibling of `KeepRegistry` (`KeepTrustState`), and `HiveMembership` restores from it, so `RootPublicKey` follows the pin. The trust state is ONE byte blob with its own leading format-version byte, so a future format is refused cleanly rather than misread. SpawnGen stores it next to the membership: localStorage in the browser, the hive folder on desktop (Lore).
+
+**Tests (each red-checked):**
+- co-owner takeover accepted, and the new root then signs;
+- takeovers refused: by a stranger, by a revoked owner, and to a revoked key;
+- a root rotation from a revoked root refused (0.2.13);
+- ping-pong refused;
+- a second takeover raises the conflict, which survives a restart;
+- a forged or badly signed rotation from an earlier root after a takeover is refused with NO conflict (Data);
+- two members that each accepted a different takeover meet: both raise the conflict (Data);
+- a NeedRegistry rotation is held, re-evaluated when the registry arrives, and the pending set stays bounded (Data);
+- a member restored while conflicted stays conflicted and accepts no registry from either contender until `ResolveConflict` (Lore);
+- `ResolveConflict` re-pins, records the loser as refused, persists both, and raises `ConflictResolved`;
+- a takeover is refused (or not re-pinned) once a newer registry revokes its signer;
+- pairing a new device after a takeover;
+- restarting an old member after a takeover;
+- a member offline during the takeover catches up through a handshake (registry, rotation, registry);
+- a v2 peer is refused cleanly, as a typed failure on both sides;
+- a trust-state blob with an unknown format version is refused.
+
+**Order:** Swarm (verifier, record v2, handshake v3, trust state), then Hive (`KeepTrustState`, restore, conflict surfacing; SpawnGen's ServerHiveTests on a local prerelease first), then SpawnGen's panel (Lore).
 
 ## Pairing (enrollment)
 

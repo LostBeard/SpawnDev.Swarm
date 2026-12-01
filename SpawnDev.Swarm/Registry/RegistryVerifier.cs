@@ -119,6 +119,10 @@ namespace SpawnDev.Swarm.Registry
             if (!rotation.HiveId.AsSpan().SequenceEqual(HiveId)) return RegistryDecision.WrongHive;
             if (rotation.Seq <= RootRotationSeq) return RegistryDecision.NotNewer;
             if (!rotation.OldRoot.AsSpan().SequenceEqual(PinnedRoot)) return RegistryDecision.SignerNotAuthorized;
+            // A root revoked in the current registry cannot rotate the pin, and the pin cannot move to a revoked key. Without
+            // this, a thief holding a revoked root key re-pinned to a key of its own, which then signed registries as the root
+            // and undid the revocation (Data, 2026-12-01).
+            if (Current != null && (Current.IsRevoked(PinnedRoot) || Current.IsRevoked(rotation.NewRoot))) return RegistryDecision.SignerRevoked;
             if (!await SwarmKey.VerifyAsync(_crypto, PinnedRoot, rotation.ToSignedBytes(), rotation.Signature)) return RegistryDecision.BadSignature;
             PinnedRoot = (byte[])rotation.NewRoot.Clone();
             RootRotationSeq = rotation.Seq;
