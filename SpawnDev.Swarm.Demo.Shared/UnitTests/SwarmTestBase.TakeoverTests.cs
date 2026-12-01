@@ -403,6 +403,57 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             ExpectFailure(resB, HandshakeFailure.LocalVersionTooOld, "the old side");
         }
 
+        /// <summary>
+        /// A device paired AFTER a takeover (pinned to the new root, no chain of its own) handshakes with a member that holds the chain
+        /// [old root -> new root]: it takes that history in (Lore: before, it judged the first link as its own rotation, refused it,
+        /// and failed every such handshake). It then refuses the superseded old root, sees a rival out of it as a fork, and a restart
+        /// of it keeps the history.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Takeover_DevicePairedAfterTakeover_TakesHistoryAndConnects()
+        {
+            var s = await NewTakeoverSwarmAsync();              // r1 by the root: owners root + co-owner; members A, B
+            var e = await SwarmKey.GenerateAsync(Crypto);        // the device paired after the takeover (handshakes as DeviceB's peer)
+            var va = await MemberVerifierAsync(s);
+            Expect(await va.AcceptRootRotationAsync((await RootRotation.CreateTakeoverAsync(s.CoOwner, s.HiveId, s.Root.PublicKey, 1, 1)).ToWire()) == RegistryDecision.Accepted, "A's takeover");
+            var r2 = await SwarmRegistry.CreateSignedAsync(s.CoOwner, s.HiveId, 2, new[] { Member(s.DeviceA.PublicKey), Member(e.PublicKey) }, new[] { Owner(s.CoOwner) }, NoRevocations);
+            Expect(await va.AcceptAsync(r2.ToWire()) == RegistryDecision.Accepted, "A's new-root registry");
+            var ve = new RegistryVerifier(Crypto, s.HiveId, s.CoOwner.PublicKey);   // the invite pinned the CURRENT root
+            Expect(await ve.AcceptAsync(r2.ToWire()) == RegistryDecision.Accepted && ve.RotationChain.Count == 0, "E's pairing state");
+
+            using var link = await ConnectAsync();
+            var ra = new SwarmHandshake(Crypto, s.DeviceA, va).RunAsync(link.A);
+            var re = new SwarmHandshake(Crypto, e, ve).RunAsync(link.B);
+            var (resA, resE) = (await ra, await re);
+            Expect(resA.Succeeded && resE.Succeeded, $"A {resA.Failure} ({resA.Detail}); E {resE.Failure} ({resE.Detail})");
+            Expect(ve.RotationChain.Count == 1 && ve.PinnedRoot.AsSpan().SequenceEqual(s.CoOwner.PublicKey), $"E's chain {ve.RotationChain.Count}, pin moved {!ve.PinnedRoot.AsSpan().SequenceEqual(s.CoOwner.PublicKey)}");
+
+            var fromOld = await SwarmRegistry.CreateSignedAsync(s.Root, s.HiveId, 3, Array.Empty<SwarmMember>(), new[] { Owner(s.Root) }, NoRevocations);
+            await ExpectDecision(ve, fromOld.ToWire(), RegistryDecision.SignerRevoked, "the superseded old root signs at E");
+            var restored = await RegistryVerifier.RestoreAsync(Crypto, s.HiveId, ve.ExportTrustState(), s.CoOwner.PublicKey);
+            Expect(restored.RotationChain.Count == 1, "E's restart lost the history");
+            Exception? wrongRoot = null;
+            try { await RegistryVerifier.RestoreAsync(Crypto, s.HiveId, ve.ExportTrustState(), (await SwarmKey.GenerateAsync(Crypto)).PublicKey); } catch (CanonicalFormatException ex) { wrongRoot = ex; }
+            Expect(wrongRoot != null, "a restore with an unrelated original root was accepted");
+            var rival = await RootRotation.CreateSignedAsync(s.Root, s.HiveId, (await SwarmKey.GenerateAsync(Crypto)).PublicKey, 1);
+            await ExpectRotation(ve, rival, RegistryDecision.Conflict, "a rival out of the old root at E");
+        }
+
+        /// <summary>History is checked (AcceptHistoryAsync): a forged link, or links that do not join up, are not taken.</summary>
+        [TestMethod]
+        public async Task Takeover_History_ForgedOrBrokenChainRefused()
+        {
+            var t = await NewTakeoverHiveAsync();
+            var takeover = await RootRotation.CreateTakeoverAsync(t.CoOwner, t.HiveId, t.Root.PublicKey, 1, 1);
+            var fresh = new RegistryVerifier(Crypto, t.HiveId, t.CoOwner.PublicKey);
+            var forged = takeover with { Signature = (byte[])t.R1.Signature.Clone() };
+            Expect(await fresh.AcceptHistoryAsync(new[] { (forged.ToWire(), t.R1.ToWire()) }) == 0 && fresh.RotationChain.Count == 0, "a forged history link was taken");
+            var other = await SwarmKey.GenerateAsync(Crypto);
+            var unrelated = await RootRotation.CreateSignedAsync(other, t.HiveId, (await SwarmKey.GenerateAsync(Crypto)).PublicKey, 1);
+            Expect(await fresh.AcceptHistoryAsync(new[] { (unrelated.ToWire(), Array.Empty<byte>()), (takeover.ToWire(), t.R1.ToWire()) }) == 0, "history that does not join up was taken");
+            Expect(await fresh.AcceptHistoryAsync(new[] { (takeover.ToWire(), t.R1.ToWire()) }) == 1 && fresh.RotationChain.Count == 1, "valid history was not taken");
+        }
+
         /// <summary>After a takeover, the new root pairs a new device: the invite carries the NEW root, which the device pins.</summary>
         [TestMethod(Timeout = 60_000)]
         public async Task Takeover_PairNewDeviceAfterTakeover()

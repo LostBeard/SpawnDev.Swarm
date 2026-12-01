@@ -43,6 +43,36 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             Expect(o.Verifier.Current!.Seq == 2 && o.Verifier.Current.HasRole(phone.PublicKey, SwarmRole.Worker), "the owner's registry was not updated");
         }
 
+        /// <summary>
+        /// The invite's role and co-owner flag, chosen by the owner (PLAN-Swarm 2e, Lore): the device enrolls as a Coordinator and is
+        /// listed in the registry's owners, so after a takeover the hive still has someone to hold the lease. A plain invite still
+        /// enrolls a Worker that is not an owner.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Pairing_InviteRoleAndCoOwner_Applied()
+        {
+            var o = await NewOwnerAsync();
+            async Task<(PairingResult Host, RegistryVerifier? Guest, SwarmKey Device)> PairAsync(PairingInvite invite, string label)
+            {
+                var device = await SwarmKey.GenerateAsync(Crypto);
+                var code = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var link = await ConnectAsync();
+                var host = o.Host.AcceptAsync(link.A, async p => p.ShortCode == await code.Task);
+                var guest = PairingGuest.JoinAsync(Crypto, invite, device, label, link.B, c => code.TrySetResult(c));
+                var (hr, (gr, gv)) = (await host, await guest);
+                Expect(hr.Succeeded && gr.Succeeded, $"pairing {label}: host {hr.Outcome} ({hr.Detail}), guest {gr.Outcome} ({gr.Detail})");
+                return (hr, gv, device);
+            }
+            var (_, _, desktop) = await PairAsync(o.Host.CreateInvite(TimeSpan.FromMinutes(5), role: SwarmRole.Coordinator, coOwner: true), "desktop");
+            var reg = o.Verifier.Current!;
+            Expect(reg.Members.Single(m => m.DevicePublicKey.AsSpan().SequenceEqual(desktop.PublicKey)).Role == SwarmRole.Coordinator, "the device was not enrolled as a Coordinator");
+            Expect(reg.IsActiveOwner(desktop.PublicKey), "the device was not listed as a co-owner");
+            var (_, _, phone) = await PairAsync(o.Host.CreateInvite(TimeSpan.FromMinutes(5)), "phone");
+            reg = o.Verifier.Current!;
+            Expect(reg.Members.Single(m => m.DevicePublicKey.AsSpan().SequenceEqual(phone.PublicKey)).Role == SwarmRole.Worker && !reg.IsActiveOwner(phone.PublicKey), "a plain invite did not enroll a Worker that is not an owner");
+            Expect(reg.IsActiveOwner(desktop.PublicKey), "a later pairing dropped the co-owner");
+        }
+
         /// <summary>The owner declines: nothing is enrolled and the owner's registry is unchanged.</summary>
         [TestMethod(Timeout = 60_000)]
         public async Task Pairing_OwnerDeclines_NothingEnrolled()

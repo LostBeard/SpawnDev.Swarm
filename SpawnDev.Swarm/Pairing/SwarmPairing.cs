@@ -177,7 +177,7 @@ namespace SpawnDev.Swarm.Pairing
         private readonly IPortableCrypto _crypto;
         private readonly SwarmKey _ownerKey;
         private readonly RegistryVerifier _verifier;
-        private readonly Dictionary<string, (long ExpiresAt, bool Used)> _tokens = new();
+        private readonly Dictionary<string, (long ExpiresAt, bool Used, SwarmRole Role, bool CoOwner)> _tokens = new();
 
         /// <summary>How long one pairing attempt may take, owner confirmation included.</summary>
         public TimeSpan Timeout { get; init; } = TimeSpan.FromMinutes(2);
@@ -196,13 +196,18 @@ namespace SpawnDev.Swarm.Pairing
 
         /// <summary>
         /// Issues a single-use invite valid for <paramref name="validFor"/>. Pass <paramref name="trackerUrl"/> so the new device
-        /// can find this one (<see cref="ListenAsync"/>, <see cref="PairingGuest.JoinViaTrackerAsync"/>).
+        /// can find this one (<see cref="ListenAsync"/>, <see cref="PairingGuest.JoinViaTrackerAsync"/>). The device it enrolls gets
+        /// <paramref name="role"/> (default Worker), and with <paramref name="coOwner"/> its key is also listed in the registry's
+        /// owners, so it can sign registries and take over if the root is lost (Lore: after a takeover a hive whose only
+        /// Coordinator was the lost device had nobody to hold the lease). Both are chosen HERE, by the owner; the invite does not
+        /// carry them and the new device cannot ask for more.
         /// </summary>
-        public PairingInvite CreateInvite(TimeSpan validFor, string? trackerUrl = null)
+        public PairingInvite CreateInvite(TimeSpan validFor, string? trackerUrl = null, SwarmRole role = SwarmRole.Worker, bool coOwner = false)
         {
+            if (!Enum.IsDefined(role)) throw new ArgumentOutOfRangeException(nameof(role));
             var token = RandomNumberGenerator.GetBytes(32);
             var expires = DateTimeOffset.UtcNow.Add(validFor).ToUnixTimeMilliseconds();
-            lock (_tokens) _tokens[Convert.ToHexString(token)] = (expires, false);
+            lock (_tokens) _tokens[Convert.ToHexString(token)] = (expires, false, role, coOwner);
             return new PairingInvite(_verifier.HiveId, _verifier.PinnedRoot, token, expires) { TrackerUrl = trackerUrl };
         }
 
@@ -260,6 +265,7 @@ namespace SpawnDev.Swarm.Pairing
 
             // Find the token by its hash and BURN it before anything else: a token is consumed on first use, success or not.
             string? tokenKey = null; byte[]? token = null;
+            SwarmRole role; bool coOwner;
             lock (_tokens)
             {
                 foreach (var (key, state) in _tokens)
@@ -270,7 +276,8 @@ namespace SpawnDev.Swarm.Pairing
                 if (tokenKey == null) return new(PairingOutcome.BadTokenProof, "unknown token", devicePub, null);
                 var st = _tokens[tokenKey];
                 if (st.Used) return new(PairingOutcome.TokenUsed, "token already used", devicePub, null);
-                _tokens[tokenKey] = (st.ExpiresAt, true);
+                _tokens[tokenKey] = (st.ExpiresAt, true, st.Role, st.CoOwner);
+                role = st.Role; coOwner = st.CoOwner;
                 if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > st.ExpiresAt) return new(PairingOutcome.TokenExpired, "token expired", devicePub, null);
             }
 
@@ -297,8 +304,11 @@ namespace SpawnDev.Swarm.Pairing
 
             var current = _verifier.Current ?? throw new InvalidOperationException("The owner device has no verified registry.");
             var members = current.Members.Where(m => !m.DevicePublicKey.AsSpan().SequenceEqual(devicePub)).ToList();
-            members.Add(new SwarmMember(devicePub, SwarmRole.Worker, 10, label, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
-            var next = await SwarmRegistry.CreateSignedAsync(_ownerKey, current.HiveId, current.Seq + 1, members, current.Owners, current.Revocations);
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            members.Add(new SwarmMember(devicePub, role, 10, label, now));
+            var owners = current.Owners.ToList();
+            if (coOwner && !owners.Any(o => o.OwnerPublicKey.AsSpan().SequenceEqual(devicePub))) owners.Add(new SwarmOwner(devicePub, label, now));
+            var next = await SwarmRegistry.CreateSignedAsync(_ownerKey, current.HiveId, current.Seq + 1, members, owners, current.Revocations);
             var decision = await _verifier.AcceptAsync(next.ToWire());
             if (decision != RegistryDecision.Accepted) return new(PairingOutcome.RegistryRejected, $"own registry update rejected: {decision}", devicePub, code);
             channel.Send(PairingMath.Frame(PairingTags.FrameEnrolled, next.ToWire()));

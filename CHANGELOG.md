@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.3 (2026-12-01)
+
+Wire-compatible with 0.3.2.
+
+- **Fix (since 0.3.0): a device paired AFTER a takeover could never get a session with a member that held the chain**
+  (Lore, reproduced in SpawnGen).
+  - Such a device is pinned by its invite to the new root and has no chain of its own. The handshake's Rotations step (and
+    0.3.2's push) gave it the chain [old root -> new root]. It judged the first link as a rotation of its own, refused it
+    (SignerNotAuthorized: not its pin) and failed the whole handshake. So it never received pushes, and never learned it was
+    removed.
+  - Now a device with no chain takes the part of a peer's chain that leads to its pin as HISTORY
+    (`RegistryVerifier.AcceptHistoryAsync`). The history is checked: every signature, the links joining up, ending at its pin.
+    It then refuses the superseded old root and detects a rival out of it as a fork.
+  - Restore accepts a chain that passes through the original root, as well as one that starts there.
+  - Tests `Takeover_DevicePairedAfterTakeover_TakesHistoryAndConnects` and `Takeover_History_ForgedOrBrokenChainRefused` (both
+    lanes). Red-checked four ways: history disabled (the exact failure Lore saw), signatures not checked, links not joining up,
+    restore demanding the old start.
+
+- `PairingHost.CreateInvite(validFor, trackerUrl, role, coOwner)`: the device an invite enrolls gets `role` (default Worker),
+  and with `coOwner` its key is also listed in the registry's owners (PLAN-Swarm 2e, Lore). Before, pairing always enrolled a
+  Worker, so after a takeover a hive whose only Coordinator was the lost device had nobody to hold the lease, and SpawnGen
+  had to sign a second registry. Both are chosen by the owner when it creates the invite; the invite does not carry them,
+  so the new device cannot ask for more. Test `Pairing_InviteRoleAndCoOwner_Applied` (both lanes), red-checked.
+
 ## 0.3.2 (2026-12-01)
 
 Handshake version 4. 0.3.0 and 0.3.1 members (version 3) still connect; they are simply never sent a push.

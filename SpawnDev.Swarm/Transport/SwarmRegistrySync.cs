@@ -168,7 +168,9 @@ namespace SpawnDev.Swarm.Transport
             var badSignature = false;
             if (links != null)
             {
-                foreach (var (rotationWire, eraWire) in links)
+                // A device pinned after a takeover takes the part of the chain that leads to its pin as history (Lore).
+                var history = await _verifier.AcceptHistoryAsync(links);
+                foreach (var (rotationWire, eraWire) in links.Skip(history))
                 {
                     if (eraWire.Length > 0)
                     {

@@ -339,6 +339,51 @@ namespace SpawnDev.Swarm.Registry
             return await SwarmKey.VerifyAsync(_crypto, candidate.Signer, candidate.ToSignedBytes(), candidate.Signature).ConfigureAwait(false);
         }
 
+        /// <summary>
+        /// For a device pinned AFTER one or more rotations (paired from an invite that pinned the root at the time, so it has no chain
+        /// of its own): records the leading part of a peer's chain that leads TO this device's pin as history, and returns how many
+        /// links that was (the caller applies the rest as usual). Without this, such a device judged the first link (out of a root
+        /// it never pinned) as a rotation of its own, refused it, and failed every handshake with a member that had the chain
+        /// (Lore, 2026-12-01). The history is checked: every link's signature verifies, the links join up (each old root is the
+        /// previous new root), and it ends at the pin. Taking it in also lets this device refuse superseded roots and see forks.
+        /// Does nothing (returns 0) when this device already has a chain, or the chain does not pass through its pin.
+        /// </summary>
+        public async Task<int> AcceptHistoryAsync(IReadOnlyList<(byte[] Rotation, byte[] Era)> links)
+        {
+            if (links.Count == 0) return 0;
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_chain.Count > 0) return 0;
+                var parsed = new List<(RootRotation Rotation, SwarmRegistry? Era)>();
+                foreach (var (rotationWire, eraWire) in links)
+                {
+                    try { parsed.Add((RootRotation.FromWire(rotationWire), eraWire.Length == 0 ? null : SwarmRegistry.FromWire(eraWire))); }
+                    catch (CanonicalFormatException) { return 0; }
+                }
+                var end = parsed.FindLastIndex(l => l.Rotation.NewRoot.AsSpan().SequenceEqual(PinnedRoot));
+                if (end < 0) return 0;
+                for (int i = 0; i <= end; i++)
+                {
+                    var rotation = parsed[i].Rotation;
+                    if (!rotation.HiveId.AsSpan().SequenceEqual(HiveId)) return 0;
+                    if (i > 0 && !rotation.OldRoot.AsSpan().SequenceEqual(parsed[i - 1].Rotation.NewRoot)) return 0;
+                    if (!await SwarmKey.VerifyAsync(_crypto, rotation.EffectiveSigner, rotation.ToSignedBytes(), rotation.Signature).ConfigureAwait(false)) return 0;
+                }
+                for (int i = 0; i <= end; i++)
+                {
+                    _chain.Add(new ChainLink(parsed[i].Rotation, parsed[i].Era));
+                    if (parsed[i].Rotation.IsTakeover) _superseded.Add((byte[])parsed[i].Rotation.OldRoot.Clone());
+                }
+                RootRotationSeq = Math.Max(RootRotationSeq, parsed[end].Rotation.Seq);
+                // The pinned root's own registry may list a superseded root as an owner again on purpose (as in AcceptCoreAsync).
+                if (Current != null && Current.Signer.AsSpan().SequenceEqual(PinnedRoot)) _superseded.RemoveAll(k => Current.IsActiveOwner(k));
+                RaiseChanged();
+                return end + 1;
+            }
+            finally { _gate.Release(); }
+        }
+
         /// <summary>The signer and signature rules for a rotation, judged against <paramref name="era"/> (the registry current then).</summary>
         private async Task<RegistryDecision> ValidateAsync(RootRotation rotation, SwarmRegistry? era, bool rivalCheck)
         {
@@ -475,15 +520,19 @@ namespace SpawnDev.Swarm.Registry
                 return rotation;
             }
             var v = new RegistryVerifier(crypto, hiveId, pin) { RootRotationSeq = seq };
-            var expectedOld = originalRoot;
+            byte[]? previousNew = null;
             foreach (var (rotationWire, eraWire) in chain)
             {
                 var rotation = await Verified(crypto, rotationWire, "A rotation").ConfigureAwait(false);
-                if (expectedOld != null && !rotation.OldRoot.AsSpan().SequenceEqual(expectedOld))
+                if (previousNew != null && !rotation.OldRoot.AsSpan().SequenceEqual(previousNew))
                     throw new CanonicalFormatException("The trust state's rotation chain does not join up.");
-                expectedOld = rotation.NewRoot;
+                previousNew = rotation.NewRoot;
                 v._chain.Add(new ChainLink(rotation, eraWire.Length == 0 ? null : SwarmRegistry.FromWire(eraWire)));
             }
+            // The chain starts at the original root, or (a device paired after a takeover, AcceptHistoryAsync) passes through it.
+            if (originalRoot != null && v._chain.Count > 0 && !v._chain[0].Rotation.OldRoot.AsSpan().SequenceEqual(originalRoot)
+                && !v._chain.Any(l => l.Rotation.NewRoot.AsSpan().SequenceEqual(originalRoot)))
+                throw new CanonicalFormatException("The trust state's rotation chain does not join up with the original root.");
             if (v._chain.Count > 0 && !v._chain[^1].Rotation.NewRoot.AsSpan().SequenceEqual(pin))
                 throw new CanonicalFormatException("The trust state's pin is not the end of its rotation chain.");
             if (v._chain.Count == 0 && originalRoot != null && !pin.AsSpan().SequenceEqual(originalRoot))

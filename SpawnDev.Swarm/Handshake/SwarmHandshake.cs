@@ -219,7 +219,9 @@ namespace SpawnDev.Swarm.Handshake
             var links = r.List(x => (Rotation: x.Bytes(), Era: x.Bytes()));
             r.End();
             if (links.Count > 64) return Fail(HandshakeFailure.Malformed, $"rotation chain of {links.Count} links");
-            foreach (var (rotationWire, eraWire) in links)
+            // A device pinned after a takeover takes the part of the chain that leads to its pin as history (Lore).
+            var history = await _verifier.AcceptHistoryAsync(links);
+            foreach (var (rotationWire, eraWire) in links.Skip(history))
             {
                 if (eraWire.Length > 0)
                 {
