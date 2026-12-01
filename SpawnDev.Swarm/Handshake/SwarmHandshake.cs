@@ -37,6 +37,15 @@ namespace SpawnDev.Swarm.Handshake
         NoFingerprints,
         /// <summary>The peer's proof did not verify: wrong key, a replay, or a man in the middle.</summary>
         BadProof,
+        /// <summary>
+        /// The peer refused THIS device's handshake version as too old: this device needs an update. (A peer reports the other
+        /// direction as <see cref="VersionTooOld"/>.)
+        /// </summary>
+        LocalVersionTooOld,
+        /// <summary>The peer's rotation chain forks from this device's (a conflicting takeover), or this device has an unresolved conflict.</summary>
+        RotationConflict,
+        /// <summary>A rotation in the peer's chain failed verification.</summary>
+        RotationRejected,
     }
 
     /// <summary>The outcome of a handshake.</summary>
@@ -103,7 +112,7 @@ namespace SpawnDev.Swarm.Handshake
 
             if (!result.Succeeded)
             {
-                if (result.Failure is not (HandshakeFailure.PeerRejected or HandshakeFailure.ChannelClosed))
+                if (result.Failure is not (HandshakeFailure.PeerRejected or HandshakeFailure.LocalVersionTooOld or HandshakeFailure.ChannelClosed))
                 {
                     try { channel.Send(new SwarmFrame(SwarmFrameType.Reject, HandshakeTranscript.RejectBody(result.Failure.ToString())).ToBytes()); } catch { }
                 }
@@ -122,25 +131,39 @@ namespace SpawnDev.Swarm.Handshake
             channel.Send(new SwarmFrame(SwarmFrameType.Hello, myHelloBytes).ToBytes());
 
             var frame = await NextAsync(channel, ct);
-            if (frame.Type == SwarmFrameType.Reject) return Fail(HandshakeFailure.PeerRejected, HandshakeTranscript.ReadReject(frame.Body));
+            if (frame.Type == SwarmFrameType.Reject) return Rejected(frame);
             if (frame.Type != SwarmFrameType.Hello) return Fail(HandshakeFailure.UnexpectedFrame, $"expected Hello, got {frame.Type}");
             var peerHelloBytes = frame.Body;
             var peer = SwarmHello.Parse(peerHelloBytes);
             if (peer.Version < MinimumVersion) return Fail(HandshakeFailure.VersionTooOld, $"peer version {peer.Version} < minimum {MinimumVersion}");
             if (!peer.HiveId.AsSpan().SequenceEqual(_verifier.HiveId)) return Fail(HandshakeFailure.WrongHive, "peer is in another hive");
 
+            // 1b. Rotation chains, both directions (version 3): a member pinned to an older root follows a takeover, and two
+            //     members that accepted different takeovers out of the same root both detect the fork.
+            channel.Send(new SwarmFrame(SwarmFrameType.Rotations, RotationsBody(_verifier)).ToBytes());
+            frame = await NextAsync(channel, ct);
+            if (frame.Type == SwarmFrameType.Reject) return Rejected(frame);
+            if (frame.Type != SwarmFrameType.Rotations) return Fail(HandshakeFailure.UnexpectedFrame, $"expected Rotations, got {frame.Type}");
+            var rotationFailure = await ApplyRotationsAsync(frame.Body);
+            if (rotationFailure != null) return rotationFailure;
+
             // 2. Registry sync: the side with the newer registry sends it; the other verifies it before judging membership.
-            if (current.Seq > peer.RegistrySeq)
+            //    Who sends is decided by the seqs BOTH Hellos announced (the rotation step may already have advanced a side's
+            //    registry with an era registry, so its current seq is not what the peer saw), and the latest registry is sent.
+            var mySeq = current.Seq;
+            if (mySeq > peer.RegistrySeq)
             {
-                channel.Send(new SwarmFrame(SwarmFrameType.Registry, current.ToWire()).ToBytes());
+                channel.Send(new SwarmFrame(SwarmFrameType.Registry, _verifier.Current!.ToWire()).ToBytes());
             }
-            else if (peer.RegistrySeq > current.Seq)
+            else if (peer.RegistrySeq > mySeq)
             {
                 frame = await NextAsync(channel, ct);
-                if (frame.Type == SwarmFrameType.Reject) return Fail(HandshakeFailure.PeerRejected, HandshakeTranscript.ReadReject(frame.Body));
+                if (frame.Type == SwarmFrameType.Reject) return Rejected(frame);
                 if (frame.Type != SwarmFrameType.Registry) return Fail(HandshakeFailure.UnexpectedFrame, $"expected Registry, got {frame.Type}");
                 var decision = await _verifier.AcceptAsync(frame.Body);
-                if (decision != RegistryDecision.Accepted) return Fail(HandshakeFailure.RegistryRejected, decision.ToString());
+                if (decision == RegistryDecision.Conflicted) return Fail(HandshakeFailure.RotationConflict, "this device has an unresolved rotation conflict");
+                // NotNewer: the rotation step already delivered it (as an era registry) or something newer.
+                if (decision is not (RegistryDecision.Accepted or RegistryDecision.NotNewer)) return Fail(HandshakeFailure.RegistryRejected, decision.ToString());
             }
 
             // 3. Membership, against the (possibly just updated) verified registry.
@@ -157,7 +180,7 @@ namespace SpawnDev.Swarm.Handshake
             channel.Send(new SwarmFrame(SwarmFrameType.Proof, proof).ToBytes());
 
             frame = await NextAsync(channel, ct);
-            if (frame.Type == SwarmFrameType.Reject) return Fail(HandshakeFailure.PeerRejected, HandshakeTranscript.ReadReject(frame.Body));
+            if (frame.Type == SwarmFrameType.Reject) return Rejected(frame);
             if (frame.Type != SwarmFrameType.Proof) return Fail(HandshakeFailure.UnexpectedFrame, $"expected Proof, got {frame.Type}");
             // The peer signed with ITS local first; from here that is our remote.
             var expected = HandshakeTranscript.ProofInput(transcript, fps.Remote, fps.Local);
@@ -171,5 +194,55 @@ namespace SpawnDev.Swarm.Handshake
             SwarmFrame.Parse(await channel.ReceiveAsync(ct));
 
         private static SwarmHandshakeResult Fail(HandshakeFailure failure, string detail) => new(failure, detail, null, null);
+
+        /// <summary>A Reject from the peer. One refusing THIS side's version is typed, so an app can say "this device needs an update" (Lore).</summary>
+        private static SwarmHandshakeResult Rejected(SwarmFrame frame)
+        {
+            var reason = HandshakeTranscript.ReadReject(frame.Body);
+            return reason == nameof(HandshakeFailure.VersionTooOld)
+                ? Fail(HandshakeFailure.LocalVersionTooOld, "the peer refused this device's handshake version: this device needs an update")
+                : Fail(HandshakeFailure.PeerRejected, reason);
+        }
+
+        private static byte[] RotationsBody(RegistryVerifier verifier) =>
+            new CanonicalWriter().Tag(HandshakeTags.Rotations)
+                .List(verifier.RotationLinks, (w, l) => w.Bytes(l.Rotation.ToWire()).Bytes(l.Era?.ToWire() ?? Array.Empty<byte>()))
+                .ToArray();
+
+        /// <summary>Applies the peer's rotation chain in order, each era registry first when this device lacks it. Null when all is well.</summary>
+        private async Task<SwarmHandshakeResult?> ApplyRotationsAsync(byte[] body)
+        {
+            var r = new CanonicalReader(body).ExpectTag(HandshakeTags.Rotations);
+            var links = r.List(x => (Rotation: x.Bytes(), Era: x.Bytes()));
+            r.End();
+            if (links.Count > 64) return Fail(HandshakeFailure.Malformed, $"rotation chain of {links.Count} links");
+            foreach (var (rotationWire, eraWire) in links)
+            {
+                if (eraWire.Length > 0)
+                {
+                    // The registry that authorised the rotation, when this device's is older. Its own outcome does not matter here:
+                    // the rotation's verdict below decides (an unacceptable era registry leaves the rotation unauthorised).
+                    var era = SwarmRegistry.FromWire(eraWire);
+                    if (_verifier.Current == null || _verifier.Current.Seq < era.Seq)
+                    {
+                        var eraDecision = await _verifier.AcceptAsync(eraWire);
+                        if (eraDecision == RegistryDecision.Conflicted) return Fail(HandshakeFailure.RotationConflict, "this device has an unresolved rotation conflict");
+                    }
+                }
+                var decision = await _verifier.AcceptRootRotationAsync(rotationWire, eraWire);
+                switch (decision)
+                {
+                    case RegistryDecision.Accepted:
+                    case RegistryDecision.NotNewer:
+                        continue;
+                    case RegistryDecision.Conflict:
+                    case RegistryDecision.Conflicted:
+                        return Fail(HandshakeFailure.RotationConflict, "the peer's root rotation chain forks from this device's");
+                    default:
+                        return Fail(HandshakeFailure.RotationRejected, decision.ToString());
+                }
+            }
+            return null;
+        }
     }
 }

@@ -107,6 +107,11 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var myHello = new SwarmHello(SwarmHello.CurrentVersion, s.HiveId, claimedKey, RandomNumberGenerator.GetBytes(32), registrySeq).ToBytes();
             ch.Send(new SwarmFrame(SwarmFrameType.Hello, myHello).ToBytes());
             var theirs = SwarmFrame.Parse(await ch.ReceiveAsync(cts.Token));
+            // Handshake version 3: both sides send their rotation chain after Hello (this peer has none) and read the other's.
+            ch.Send(new SwarmFrame(SwarmFrameType.Rotations, new SpawnDev.Swarm.Canonical.CanonicalWriter().Tag(HandshakeTags.Rotations)
+                .List(Array.Empty<byte[]>(), (w, x) => w.Bytes(x)).ToArray()).ToBytes());
+            var rotations = SwarmFrame.Parse(await ch.ReceiveAsync(cts.Token));
+            if (rotations.Type != SwarmFrameType.Rotations) throw new Exception($"scripted peer: expected Rotations, got {rotations.Type}");
             var fps = await ch.GetVerifiedFingerprintsAsync() ?? throw new Exception("scripted peer: no fingerprints");
             ch.Send(new SwarmFrame(SwarmFrameType.Proof, await makeProof(myHello, theirs.Body, fps)).ToBytes());
         }

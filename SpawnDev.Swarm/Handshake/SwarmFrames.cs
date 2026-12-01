@@ -14,6 +14,8 @@ namespace SpawnDev.Swarm.Handshake
         Proof = 3,
         /// <summary>The sender is closing the handshake; the body is a reason.</summary>
         Reject = 4,
+        /// <summary>The sender's root rotation chain, each rotation with its era registry (handshake version 3).</summary>
+        Rotations = 5,
     }
 
     /// <summary>A decoded control frame.</summary>
@@ -33,7 +35,7 @@ namespace SpawnDev.Swarm.Handshake
         {
             if (message.Length < 1) throw new CanonicalFormatException("Empty control frame.");
             var type = message[0];
-            if (type < (byte)SwarmFrameType.Hello || type > (byte)SwarmFrameType.Reject) throw new CanonicalFormatException($"Unknown control frame type {type}.");
+            if (type < (byte)SwarmFrameType.Hello || type > (byte)SwarmFrameType.Rotations) throw new CanonicalFormatException($"Unknown control frame type {type}.");
             return new SwarmFrame((SwarmFrameType)type, message.AsSpan(1).ToArray());
         }
     }
@@ -44,7 +46,9 @@ namespace SpawnDev.Swarm.Handshake
         /// <summary>The handshake protocol version this build speaks.</summary>
         // 2: sessions send heartbeats (SwarmSession type 4). A 1 peer treats a heartbeat as a Seq violation, so 1 and 2 refuse
         // each other here (VersionTooOld) rather than closing mid-session.
-        public const ushort CurrentVersion = 2;
+        // 3: after Hello both sides send their root rotation chain (Rotations frame), so a member pinned to an older root follows
+        // a takeover. The Hello format is unchanged, so a 2 peer still parses a 3 Hello and receives a clean Reject(VersionTooOld).
+        public const ushort CurrentVersion = 3;
 
         /// <summary>Canonical body bytes.</summary>
         public byte[] ToBytes() =>
@@ -74,6 +78,8 @@ namespace SpawnDev.Swarm.Handshake
         public const string Proof = "SpawnDev.Swarm/v1/handshake";
         /// <summary>A reject reason.</summary>
         public const string Reject = "SpawnDev.Swarm/v1/reject";
+        /// <summary>The Rotations frame body.</summary>
+        public const string Rotations = "SpawnDev.Swarm/v1/rotations";
     }
 
     /// <summary>The transcript and proof inputs, built identically on both sides.</summary>

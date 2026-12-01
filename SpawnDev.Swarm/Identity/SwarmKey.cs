@@ -217,6 +217,12 @@ namespace SpawnDev.Swarm.Identity
         public const string Registry = "SpawnDev.Swarm/v1/registry";
         /// <summary>A root rotation record.</summary>
         public const string RootRotation = "SpawnDev.Swarm/v1/root-rotation";
+        /// <summary>A root rotation record with an explicit signer and authorising registry seq (a co-owner takeover).</summary>
+        public const string RootRotation2 = "SpawnDev.Swarm/v2/root-rotation";
+        /// <summary>A rotation's comparison code (what a person matches between devices in a conflict).</summary>
+        public const string RotationCode = "SpawnDev.Swarm/v1/rotation-code";
+        /// <summary>A device's exported trust state.</summary>
+        public const string TrustState = "SpawnDev.Swarm/v1/trust-state";
         /// <summary>The coordinator lease.</summary>
         public const string Lease = "SpawnDev.Swarm/v1/lease";
         /// <summary>A relayed message, signed by its origin.</summary>

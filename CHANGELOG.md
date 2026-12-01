@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0 (2026-12-01)
+
+**Breaking: handshake version 3.** A 0.3 member refuses a 0.2 member, so upgrade every member of a hive together. The new side
+reports `HandshakeFailure.VersionTooOld`, and a 0.3 side refused by a newer one reports the new `LocalVersionTooOld` ("this device
+needs an update"). A 0.2 member sees `PeerRejected` with the reason "VersionTooOld". On SpawnDev.RTC 2.5.8.
+
+**Owner takeover (co-owner recovery).** Asked by Lore for SpawnGen, whose browser-created hives have a non-extractable root key
+in IndexedDB: if that browser's data is cleared, the hive could never change again. Designed with Data, who hardened it. See
+PLAN-Swarm "Owner takeover".
+- `RootRotation.CreateTakeoverAsync`: a co-owner (an active owner in `Owners`) makes ITSELF the root. The rotation (v2 record)
+  names its signer and the registry seq that authorised it. The verifier accepts it only when the signer is an active, unrevoked
+  owner in its current registry. A takeover bound to a registry it lacks is held (`NeedRegistry`, one per old root) and
+  re-evaluated when that registry arrives.
+- After a takeover the old root is treated as revoked, for registries and rotations, so it cannot take the root back.
+- Forks: a second VALID rotation out of the same root (the real co-owner and a thief holding the old root key) raises
+  `RotationConflicted` and returns `Conflict`. Nothing is re-pinned, and the device accepts no registry or rotation
+  (`Conflicted`) until `ResolveConflictAsync(chosen)`. Junk rivals are refused without a conflict. The app shows each
+  contender's `RootRotation.ComparisonCode` (16 base32 characters, ~80 bits), and a person picks on each device.
+  `ResolveConflictAsync` refuses when the two codes are equal. The loser is refused from then on.
+- Trust state: `RegistryVerifier.ExportTrustState()` (one blob with a leading format byte; `TrustStateChanged` says when) and
+  `RegistryVerifier.RestoreAsync(crypto, hiveId, blob)`. These keep the pin, the rotation chain with each rotation's era registry,
+  superseded roots, refused rotations and an unresolved conflict. A restore re-verifies rotations and registries, stays
+  conflicted, and refuses an unknown format.
+- Handshake v3: after Hello, both sides send their rotation chain (new `Rotations` frame). A member pinned to an older root
+  follows a takeover in one handshake, and two members on diverged chains both fail with `RotationConflict`. Who sends the
+  newer registry is decided by the seqs both Hellos announced.
+- Pairing after a takeover needs nothing new: the invite carries the host's current pin.
+- Tests (13, red-checked by 14 mutations, one per rule).
+
 ## 0.2.13 (2026-12-01)
 
 On SpawnDev.RTC 2.5.8 (SpawnDev.SIPSorcery 10.0.17). Interoperates with 0.2.x.
