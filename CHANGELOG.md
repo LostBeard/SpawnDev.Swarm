@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.1 (2026-12-01)
+
+On SpawnDev.RTC 2.5.10 (SpawnDev.SIPSorcery 10.0.18). Wire-compatible with 0.3.0.
+
+- **TURN from the tracker** (Lore, for SpawnGen on the SpawnDev hub). A tracker that issues TURN credentials (SpawnDev.RTC.Server
+  2.5.5+, e.g. the hub) issues them only on the device's own announce socket, for that socket's peer id, so only the component
+  holding the tracker client can ask.
+  - `SwarmConnector.UseTrackerTurn`: announces without offers, asks for credentials (kept fresh), then announces with offers,
+    so even the first connections get TURN. Each new connection's ICE servers are the app's plus the tracker's TURN entry. The
+    app's `IceTransportPolicy` is kept, e.g. "relay" for a relay-only diagnostic. A tracker that offers none raises
+    `TurnWarning` and connections go ahead without TURN. `TurnCredentials` shows the current set.
+  - `PairingHost.ListenAsync(..., useTrackerTurn)` and `PairingGuest.JoinViaTrackerAsync(..., useTrackerTurn)`: the same for
+    pairing.
+  - `TrackerTurn.Merge` and `TrackerTurn.PrepareAsync` are public for apps with their own tracker clients.
+  - A pairing rendezvous that times out now reports how many connections it made, whether TURN credentials were issued, and
+    each connection's state and (desktop) ICE candidates and pairs, in the pairing result's detail.
+  - Test server: the tracker issues credentials and gates a TURN server whose relayed address (203.0.113.1) this machine cannot
+    reach, so relay-only connections prove the whole path. A second tracker path offers no TURN.
+  - Tests:
+    - `TrackerTurn_Merge_AddsKeepsAndCopies` and `TrackerTurn_RelayCandidateGathered`;
+    - `Connector_TrackerTurn_RelayOnly_SessionOpens` and `Connector_TrackerTurn_NotOffered_WarnsAndConnects`;
+    - `Pairing_ViaTracker_TrackerTurn_RelayOnly_Enrolled`.
+    The relay-only ones run on the desktop lane only: Chrome sends TURN from its LAN-bound socket, which cannot reach the
+    loopback test TURN server (measured). The browser against the real hub is covered by WebTorrent's LiveHub test.
+    Red-checked five ways: no per-connection config (connector, pairing), credentials never requested, Merge replacing the
+    app's servers, no warning.
+  - Found on the way, fixed in RTC 2.5.9/2.5.10: a desktop peer never advertised gathered relay candidates through a tracker,
+    and one malformed datagram stopped the TURN server for everyone.
+
 ## 0.3.0 (2026-12-01)
 
 **Breaking: handshake version 3.** A 0.3 member refuses a 0.2 member, so upgrade every member of a hive together. The new side

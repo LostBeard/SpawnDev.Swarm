@@ -3,6 +3,7 @@ using SpawnDev.RTC;
 using SpawnDev.RTC.Signaling;
 using SpawnDev.Swarm.Canonical;
 using SpawnDev.Swarm.Handshake;
+using SpawnDev.Swarm.Transport;
 using SpawnDev.SpawnJS.Cryptography;
 
 namespace SpawnDev.Swarm.Pairing
@@ -35,6 +36,12 @@ namespace SpawnDev.Swarm.Pairing
             /// <summary>The open swarm-ctl channel to the other device, or null when it did not appear in time.</summary>
             public RtcSwarmControlChannel? Channel { get; internal set; }
 
+            /// <summary>
+            /// When no channel opened: what happened to each connection the meeting made (connection and ICE state, and on desktop the
+            /// candidates and candidate pairs), and whether the tracker gave TURN credentials. Empty when nothing was tried.
+            /// </summary>
+            public string Diagnostics { get; internal set; } = "";
+
             /// <inheritdoc/>
             public async ValueTask DisposeAsync()
             {
@@ -54,14 +61,16 @@ namespace SpawnDev.Swarm.Pairing
         /// channel to open. <paramref name="makeOffer"/> is true on the new device only.
         /// </summary>
         public static async Task<Meeting> MeetAsync(IPortableCrypto crypto, string trackerUrl, byte[] token, bool makeOffer, TimeSpan wait,
-            RTCPeerConnectionConfig? config = null, Action<System.Net.WebSockets.ClientWebSocketOptions>? configureSocket = null, CancellationToken cancellationToken = default)
+            RTCPeerConnectionConfig? config = null, Action<System.Net.WebSockets.ClientWebSocketOptions>? configureSocket = null, CancellationToken cancellationToken = default,
+            bool useTrackerTurn = false)
         {
             var meeting = new Meeting { Room = await RoomForTokenAsync(crypto, token) };
             var opened = new TaskCompletionSource<RtcSwarmControlChannel>(TaskCreationOptions.RunContinuationsAsynchronously);
             var pcs = new System.Collections.Concurrent.ConcurrentDictionary<string, IRTCPeerConnection>();
+            var made = new System.Collections.Concurrent.ConcurrentBag<IRTCPeerConnection>();
             var handler = new RtcPeerConnectionRoomHandler(config) { DataChannelLabel = RtcSwarmControlChannel.Label };
             meeting.Handler = handler;
-            handler.OnPeerConnectionCreated = (pc, remoteHex) => { if (remoteHex.Length > 0) pcs[remoteHex] = pc; return Task.CompletedTask; };
+            handler.OnPeerConnectionCreated = (pc, remoteHex) => { made.Add(pc); if (remoteHex.Length > 0) pcs[remoteHex] = pc; return Task.CompletedTask; };
             handler.OnPeerConnection += (pc, remoteHex) => pcs[remoteHex] = pc;
             handler.OnDataChannel += (dc, remoteHex) =>
             {
@@ -81,13 +90,35 @@ namespace SpawnDev.Swarm.Pairing
             };
             meeting.Client = new TrackerSignalingClient(trackerUrl, RandomNumberGenerator.GetBytes(20), configureSocket);
             meeting.Client.Subscribe(meeting.Room, handler);
+            if (useTrackerTurn) handler.ConfigProvider = () => TrackerTurn.Merge(config, meeting.Client?.TurnCredentials);
             try
             {
-                await meeting.Client.AnnounceAsync(meeting.Room, new AnnounceOptions { Event = "started", NumWant = makeOffer ? 1 : 0 }, cancellationToken);
+                if (useTrackerTurn)
+                {
+                    // Pairing goes ahead without TURN when the tracker has none (the devices may well reach each other directly).
+                    await TrackerTurn.PrepareAsync(meeting.Client, meeting.Room, null, cancellationToken);
+                    await meeting.Client.AnnounceAsync(meeting.Room, new AnnounceOptions { NumWant = makeOffer ? 1 : 0 }, cancellationToken);
+                }
+                else await meeting.Client.AnnounceAsync(meeting.Room, new AnnounceOptions { Event = "started", NumWant = makeOffer ? 1 : 0 }, cancellationToken);
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 cts.CancelAfter(wait);
                 try { await opened.Task.WaitAsync(cts.Token); }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+                if (meeting.Channel == null)
+                {
+                    static string D(IRTCPeerConnection pc)
+                    {
+                        try
+                        {
+                            return $"connection {pc.ConnectionState}, ice {pc.IceConnectionState}" +
+                                (pc is SpawnDev.RTC.Desktop.DesktopRTCPeerConnection d ? $" [{d.GetIceDiagnostics()}]" : "");
+                        }
+                        catch (Exception ex) { return "unavailable: " + ex.Message; } // a closed browser connection may not answer
+                    }
+                    meeting.Diagnostics = $"{made.Count} connection(s) made" +
+                        (useTrackerTurn ? $", TURN credentials {(meeting.Client.TurnCredentials != null ? "issued" : "NOT issued")}" : "") +
+                        string.Concat(made.Select((pc, i) => $"; #{i + 1}: {D(pc)}"));
+                }
             }
             catch
             {

@@ -60,6 +60,21 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>How many offers each announce carries.</summary>
         public int NumWant { get; init; } = 5;
 
+        /// <summary>
+        /// Use TURN credentials from the tracker (a SpawnDev.RTC 2.5.5+ tracker that issues them, such as the SpawnDev hub). The
+        /// connector announces without offers, asks the tracker on its own socket (only that socket can get credentials for this
+        /// peer), keeps them fresh, and ADDS them to the ICE servers of every new connection (the config's own entries stay; its
+        /// IceTransportPolicy, e.g. "relay" for a relay-only diagnostic, is kept). A tracker that offers none raises
+        /// <see cref="TurnWarning"/> and connections go ahead without TURN.
+        /// </summary>
+        public bool UseTrackerTurn { get; init; }
+
+        /// <summary>Raised when <see cref="UseTrackerTurn"/> is set but the tracker gave no TURN credentials (not offered, refused, or no answer).</summary>
+        public event Action<string>? TurnWarning;
+
+        /// <summary>The tracker's current TURN credentials, or null.</summary>
+        public TrackerTurnCredentials? TurnCredentials => _client?.TurnCredentials;
+
         /// <summary>Each session's <see cref="SwarmSession.HeartbeatInterval"/> (default 1 s).</summary>
         public TimeSpan HeartbeatInterval
         {
@@ -109,9 +124,15 @@ namespace SpawnDev.Swarm.Transport
             _handler.OnPeerConnectionCreated = OnPeerConnectionCreated;
             _handler.OnPeerConnection += OnPeerConnection;
             _handler.OnDataChannel += OnDataChannel;
+            if (UseTrackerTurn) _handler.ConfigProvider = () => TrackerTurn.Merge(_config, _client?.TurnCredentials);
             _client = new TrackerSignalingClient(_trackerUrl, RandomNumberGenerator.GetBytes(20), ConfigureSocket);
             _client.Subscribe(_room, _handler);
-            await _client.AnnounceAsync(_room, new AnnounceOptions { Event = "started", NumWant = NumWant }, cancellationToken);
+            if (UseTrackerTurn)
+            {
+                await TrackerTurn.PrepareAsync(_client, _room, w => TurnWarning?.Invoke(w), cancellationToken);
+                await _client.AnnounceAsync(_room, new AnnounceOptions { NumWant = NumWant }, cancellationToken);
+            }
+            else await _client.AnnounceAsync(_room, new AnnounceOptions { Event = "started", NumWant = NumWant }, cancellationToken);
         }
 
         private Task OnPeerConnectionCreated(IRTCPeerConnection pc, string remoteHex)

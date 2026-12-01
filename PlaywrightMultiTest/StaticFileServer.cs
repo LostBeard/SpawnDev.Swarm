@@ -12,6 +12,8 @@ namespace PlaywrightMultiTest
     {
         WebApplication? app;
         Task? runningTask;
+        /// <summary>The tracker-gated TURN server next to the tracker (tracker-TURN tests).</summary>
+        SIPSorcery.Net.TurnServer? TurnServer;
         string WWWRoot;
         string RequestPath;
         public string Url { get; private set; }
@@ -96,7 +98,28 @@ namespace PlaywrightMultiTest
                 // WebTorrent-protocol tracker for the SwarmConnector tests (SpawnDev.RTC.Server).
                 app.UseWebSockets();
                 // Re-announce every 5 s (production default 30 s) so Connector_LongLivedSession spans several re-announces quickly.
-                app.UseRtcSignaling("/announce", new SpawnDev.RTC.Server.TrackerServerOptions { AnnounceIntervalSeconds = 5 });
+                // It also issues TURN credentials (as the SpawnDev hub does) for the tracker-TURN tests: a TURN server on loopback whose
+                // RELAYED address is 203.0.113.1 (TEST-NET-3, unreachable from this machine), gated on this tracker's announces, so
+                // relay-only peers connect only through it (SIPSorcery 10.0.17 delivers between its own allocations internally).
+                // Tests that never ask for credentials are unaffected.
+                const string turnSecret = "swarm-pmt-turn-secret-32-bytes-padded!!";
+                const string turnRealm = "swarm-pmt";
+                int turnPort;
+                using (var probe = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Loopback, 0))) turnPort = ((IPEndPoint)probe.Client.LocalEndPoint!).Port;
+                var tracker = app.UseRtcSignaling("/announce", new SpawnDev.RTC.Server.TrackerServerOptions
+                {
+                    AnnounceIntervalSeconds = 5,
+                    TurnCredentials = SpawnDev.RTC.Server.EphemeralTurnCredentials.Issuer(turnSecret, new[] { $"turn:127.0.0.1:{turnPort}?transport=udp" }, TimeSpan.FromMinutes(10)),
+                });
+                TurnServer = new SIPSorcery.Net.TurnServer(new SIPSorcery.Net.TurnServerConfig
+                {
+                    ListenAddress = IPAddress.Loopback, Port = turnPort, EnableUdp = true, EnableTcp = false,
+                    RelayAddress = IPAddress.Parse("203.0.113.1"), Realm = turnRealm,
+                    ResolveHmacKey = SpawnDev.RTC.Server.EphemeralTurnCredentials.TrackerGatedResolver(turnSecret, turnRealm, tracker),
+                });
+                TurnServer.Start();
+                // A second tracker that offers no TURN (UseTrackerTurn must warn and connect without it).
+                app.UseRtcSignaling("/announce-noturn", new SpawnDev.RTC.Server.TrackerServerOptions { AnnounceIntervalSeconds = 5 });
 
                 // Bench.HiddenTabTimers: the bench page posts its device public key (hex) and gets back what it needs to join.
                 // 404 unless a bench has set BenchEnroll.
@@ -209,6 +232,8 @@ namespace PlaywrightMultiTest
         }
         public async Task Stop()
         {
+            try { TurnServer?.Stop(); TurnServer?.Dispose(); } catch { }
+            TurnServer = null;
             if (app == null || runningTask == null) return;
             try
             {

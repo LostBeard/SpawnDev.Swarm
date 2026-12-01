@@ -210,16 +210,18 @@ namespace SpawnDev.Swarm.Pairing
         /// Waits on the invite's tracker for the device that scanned <paramref name="invite"/> (until the invite expires), then
         /// runs <see cref="AcceptAsync"/> with it. Call it before showing the QR code. The devices meet in a room derived from the
         /// invite's secret token, so the tracker learns nothing about the hive; only the new device makes an offer, so both sides
-        /// pair on the same connection. The connection is closed when pairing ends.
+        /// pair on the same connection. The connection is closed when pairing ends. With <paramref name="useTrackerTurn"/>, the
+        /// connection also gets the tracker's TURN credentials (see <see cref="Transport.SwarmConnector.UseTrackerTurn"/>); pairing
+        /// goes ahead without them when the tracker has none.
         /// </summary>
         public async Task<PairingResult> ListenAsync(PairingInvite invite, Func<PairingPrompt, Task<bool>> confirm, RTCPeerConnectionConfig? config = null,
-            Action<System.Net.WebSockets.ClientWebSocketOptions>? configureSocket = null, CancellationToken cancellationToken = default)
+            Action<System.Net.WebSockets.ClientWebSocketOptions>? configureSocket = null, CancellationToken cancellationToken = default, bool useTrackerTurn = false)
         {
             if (invite.TrackerUrl is not string url) throw new ArgumentException("The invite has no tracker URL.", nameof(invite));
             var wait = DateTimeOffset.FromUnixTimeMilliseconds(invite.ExpiresAtUnixMs) - DateTimeOffset.UtcNow;
             if (wait <= TimeSpan.Zero) return new(PairingOutcome.TokenExpired, "the invite has expired", null, null);
-            await using var meeting = await PairingRendezvous.MeetAsync(_crypto, url, invite.Token, makeOffer: false, wait, config, configureSocket, cancellationToken);
-            if (meeting.Channel == null) return new(PairingOutcome.Timeout, "no device joined before the invite expired", null, null);
+            await using var meeting = await PairingRendezvous.MeetAsync(_crypto, url, invite.Token, makeOffer: false, wait, config, configureSocket, cancellationToken, useTrackerTurn);
+            if (meeting.Channel == null) return new(PairingOutcome.Timeout, $"no device joined before the invite expired ({meeting.Diagnostics})", null, null);
             return await AcceptAsync(meeting.Channel, confirm, cancellationToken);
         }
 
@@ -310,17 +312,18 @@ namespace SpawnDev.Swarm.Pairing
         /// <summary>
         /// Enrolls this device using a scanned <paramref name="invite"/> that carries a <see cref="PairingInvite.TrackerUrl"/>:
         /// finds the owner device there (<see cref="PairingHost.ListenAsync"/>), then runs <see cref="JoinAsync"/> on that
-        /// connection. <paramref name="timeout"/> (default 2 minutes) covers finding the owner and pairing.
+        /// connection. <paramref name="timeout"/> (default 2 minutes) covers finding the owner and pairing. With
+        /// <paramref name="useTrackerTurn"/>, the connection also gets the tracker's TURN credentials (none: it goes ahead without).
         /// </summary>
         public static async Task<(PairingResult Result, RegistryVerifier? Verifier)> JoinViaTrackerAsync(IPortableCrypto crypto, PairingInvite invite, SwarmKey deviceKey, string label,
             Action<string>? showCode = null, RTCPeerConnectionConfig? config = null, Action<System.Net.WebSockets.ClientWebSocketOptions>? configureSocket = null,
-            TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+            TimeSpan? timeout = null, CancellationToken cancellationToken = default, bool useTrackerTurn = false)
         {
             if (invite.TrackerUrl is not string url) throw new ArgumentException("The invite has no tracker URL.", nameof(invite));
             var total = timeout ?? TimeSpan.FromMinutes(2);
             var started = System.Diagnostics.Stopwatch.StartNew();
-            await using var meeting = await PairingRendezvous.MeetAsync(crypto, url, invite.Token, makeOffer: true, total, config, configureSocket, cancellationToken);
-            if (meeting.Channel == null) return (new(PairingOutcome.Timeout, "the owner device was not found on the tracker", null, null), null);
+            await using var meeting = await PairingRendezvous.MeetAsync(crypto, url, invite.Token, makeOffer: true, total, config, configureSocket, cancellationToken, useTrackerTurn);
+            if (meeting.Channel == null) return (new(PairingOutcome.Timeout, $"the owner device was not found on the tracker ({meeting.Diagnostics})", null, null), null);
             var left = total - started.Elapsed;
             if (left <= TimeSpan.Zero) left = TimeSpan.FromSeconds(1);
             return await JoinAsync(crypto, invite, deviceKey, label, meeting.Channel, showCode, left, cancellationToken);
