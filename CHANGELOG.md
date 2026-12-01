@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.4 (2026-12-01)
+
+Wire-compatible with 0.3.3. No Swarm code change.
+
+- On SpawnDev.RTC 2.5.11 (SpawnDev.SIPSorcery 10.0.19):
+  - after a tracker reconnect, `UseTrackerTurn` peers ask for TURN credentials at once, so a tracker restarted with a new
+    secret does not leave them holding refused credentials for up to 18 h;
+  - `SwarmLink`'s "data channels did not open" error now carries ICE counters that never reset (timer ticks, total checks,
+    last success, nomination, controlling side), for PLAN item 2a.
+
 ## 0.3.3 (2026-12-01)
 
 Wire-compatible with 0.3.2.
