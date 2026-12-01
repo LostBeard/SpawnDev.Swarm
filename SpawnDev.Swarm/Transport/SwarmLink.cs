@@ -12,7 +12,11 @@ namespace SpawnDev.Swarm.Transport
     /// <param name="Verifier">This end's verifier.</param>
     /// <param name="Control">This end's swarm-ctl channel (the handshake already ran on it).</param>
     /// <param name="Bulk">This end's swarm-bulk channel.</param>
-    public sealed record SwarmLinkEnd(string Name, byte[] PeerDevicePublicKey, RegistryVerifier Verifier, RtcSwarmControlChannel Control, RtcSwarmControlChannel Bulk);
+    public sealed record SwarmLinkEnd(string Name, byte[] PeerDevicePublicKey, RegistryVerifier Verifier, RtcSwarmControlChannel Control, RtcSwarmControlChannel Bulk)
+    {
+        /// <summary>The handshake version the peer announced; pass it to the session (<see cref="SwarmSession.PeerVersion"/>).</summary>
+        public ushort PeerVersion { get; init; }
+    }
 
     /// <summary>
     /// Two devices connected IN ONE PROCESS over real RTC (real DTLS, real data channels, the real handshake), with an
@@ -127,9 +131,9 @@ namespace SpawnDev.Swarm.Transport
                 if (!ra.PeerDevicePublicKey!.AsSpan().SequenceEqual(keyB.PublicKey) || !rb.PeerDevicePublicKey!.AsSpan().SequenceEqual(keyA.PublicKey))
                     throw new InvalidOperationException("SwarmLink: the handshake authenticated the wrong keys.");
 
-                var create = createSession ?? (e => new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk));
-                var a = create(new SwarmLinkEnd("A", keyB.PublicKey, verifierA, ctlA, bulkA));
-                var b = create(new SwarmLinkEnd("B", keyA.PublicKey, verifierB, ctlB, bulkB));
+                var create = createSession ?? (e => new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk) { PeerVersion = e.PeerVersion });
+                var a = create(new SwarmLinkEnd("A", keyB.PublicKey, verifierA, ctlA, bulkA) { PeerVersion = ra.PeerVersion });
+                var b = create(new SwarmLinkEnd("B", keyA.PublicKey, verifierB, ctlB, bulkB) { PeerVersion = rb.PeerVersion });
                 return new SwarmLink(pcA, pcB, ctlA, bulkA, ctlB, bulkB, a, b);
             }
             catch

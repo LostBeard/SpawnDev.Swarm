@@ -29,6 +29,8 @@ namespace SpawnDev.Swarm.Transport
         private readonly Dictionary<string, PeerState> _byRemote = new();
         private TrackerSignalingClient? _client;
         private RtcPeerConnectionRoomHandler? _handler;
+        private readonly SwarmRegistrySync _sync;
+        private readonly HashSet<SwarmSession> _sessions = new();
         private RoomKey _room;
 
         private sealed class PeerState
@@ -44,6 +46,21 @@ namespace SpawnDev.Swarm.Transport
         /// <see cref="SwarmSession.Start"/>.
         /// </summary>
         public Func<SwarmSession, Task>? OnSession { get; set; }
+
+        /// <summary>
+        /// Registry sync over this connector's sessions: every session whose peer speaks handshake 4+ gets registry pushes, so a
+        /// change an owner makes (a device added, a co-owner, a revocation, a takeover) reaches connected members within seconds.
+        /// </summary>
+        public SwarmRegistrySync RegistrySync => _sync;
+
+        /// <summary>
+        /// Raised once when an adopted registry no longer lists THIS device: the connector has closed every session; tell the person
+        /// "this device was removed from the hive".
+        /// </summary>
+        public event Action? RemovedFromHive;
+
+        // Test hook: the handshake version this connector announces (to play a 0.3.0 member).
+        internal ushort? HandshakeAnnouncedVersion { get; init; }
 
         /// <summary>Raised when a peer the tracker introduced fails the handshake. Its connection has been closed.</summary>
         public event Action<SwarmHandshakeResult>? OnHandshakeFailed;
@@ -103,6 +120,31 @@ namespace SpawnDev.Swarm.Transport
             _verifier = verifier;
             _trackerUrl = trackerUrl;
             _config = config;
+            _sync = new SwarmRegistrySync(verifier, deviceKey.PublicKey);
+            _sync.RemovedFromHive += OnRemovedFromHive;
+            _verifier.Accepted += OnRegistryAdopted;
+        }
+
+        // Every adoption re-checks every session: a peer the new registry revokes OR no longer lists is closed now, not at its
+        // next message or reconnect (Data).
+        // The close waits a moment so the push just sent can reach the peer it removes (it then knows it was removed); meanwhile
+        // every message it sends is already checked against the new registry, so the grace grants it nothing.
+        private void OnRegistryAdopted(SwarmRegistry registry)
+        {
+            SwarmSession[] sessions;
+            lock (_lock) sessions = _sessions.ToArray();
+            _ = Task.Delay(RevocationGrace).ContinueWith(_ => { foreach (var s in sessions) { try { s.OnRegistryChanged(); } catch { } } }, TaskScheduler.Default);
+        }
+
+        /// <summary>How long after adopting a registry the sessions of peers it revokes or no longer lists are closed (default 1 s).</summary>
+        public TimeSpan RevocationGrace { get; init; } = TimeSpan.FromSeconds(1);
+
+        private void OnRemovedFromHive()
+        {
+            SwarmSession[] sessions;
+            lock (_lock) sessions = _sessions.ToArray();
+            foreach (var s in sessions) { try { s.Close(); } catch { } }
+            try { RemovedFromHive?.Invoke(); } catch { }
         }
 
         /// <summary>
@@ -191,13 +233,22 @@ namespace SpawnDev.Swarm.Transport
                     return;
                 }
             }
-            var result = await new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout }.RunAsync(ctl);
+            var handshake = HandshakeAnnouncedVersion is { } v
+                ? new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout, AnnouncedVersion = v }
+                : new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout };
+            var result = await handshake.RunAsync(ctl);
             if (!result.Succeeded) { Fail(state, result); return; }
             var session = new SwarmSession(result.PeerDevicePublicKey!, _verifier, ctl, state.Bulk!)
             {
                 HeartbeatInterval = HeartbeatInterval,
                 MissedBeatsBeforeClose = MissedBeatsBeforeClose,
+                PeerVersion = result.PeerVersion,
             };
+            // A peer older than handshake 4 is never sent a push. A connector playing an older member (the test hook) does not take
+            // pushes either, exactly as a 0.3.0 build has no handler for them.
+            if ((HandshakeAnnouncedVersion ?? Handshake.SwarmHello.CurrentVersion) >= SwarmRegistrySync.MinimumPeerVersion) _sync.Attach(session);
+            lock (_lock) _sessions.Add(session);
+            _ = session.Closed.ContinueWith(_ => { lock (_lock) _sessions.Remove(session); }, TaskScheduler.Default);
             // When the session ends (PeerUnresponsive, revoked, closed), end its connection too. SpawnDev.RTC's room handler
             // keeps a CONNECTED connection against duplicate offers from the same peer (RTC 2.5.1), so a dead session's
             // still-connected peer connection would otherwise block that peer from reconnecting until ICE gives up (~17.5 s).
@@ -220,6 +271,8 @@ namespace SpawnDev.Swarm.Transport
                 await _client.DisposeAsync();
             }
             _handler?.Dispose();
+            _verifier.Accepted -= OnRegistryAdopted;
+            _sync.Dispose();
         }
     }
 }

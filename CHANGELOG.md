@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.2 (2026-12-01)
+
+Handshake version 4. 0.3.0 and 0.3.1 members (version 3) still connect; they are simply never sent a push.
+
+- **Registry push over open sessions** (`SwarmRegistrySync`; Lore found the gap in SpawnGen, Data hardened the design).
+  Before this, a newer registry (a new device, a co-owner, a revocation) reached a member only at its next handshake.
+  SpawnGen saw a co-owner still on registry 3 after 60 s while connected to the owner on 4. It then took over from 3 and
+  dropped a device.
+  - Whenever a device adopts something newer (a registry or a root rotation), it pushes {rotation chain with era registries,
+    current registry} to every session whose peer speaks version 4. A member that adopts it pushes on in turn, so each change
+    floods once and stops.
+  - A newly raised fork is forwarded once, so it surfaces hive-wide.
+  - `SwarmConnector` attaches every session (`RegistrySync`). Attach sessions you make yourself (`SwarmLink`) before Start.
+  - **Revoked or removed peers close.** On every adoption the connector re-checks every session, after `RevocationGrace` (1 s)
+    so the push reaches the removed peer first; each message is already checked against the new registry meanwhile.
+  - **The removed device is told:** `SwarmConnector.RemovedFromHive` / `SwarmRegistrySync.RemovedFromHive`; its sessions close.
+  - **Bounded receiver:**
+    - at most 64 rotation links per push;
+    - every push that does not END in an adoption (stale, unauthorised signer, unverifiable) is charged to the peer's budget
+      (`NonAdoptingPushesPerMinute`, 30), and an exhausted budget drops pushes before any verification;
+    - a push whose signature does not verify closes the session.
+  - `SwarmHandshakeResult.PeerVersion`, `SwarmSession.PeerVersion` and `HasHandler`; `SwarmLinkEnd.PeerVersion`.
+    `SwarmRelayer` leaves registry sync to `SwarmRegistrySync` when it already owns the session.
+  - Tests (both lanes): a newer registry reaches a connected member; a revocation closes the session and tells the removed
+    device; removed-not-revoked closes; a takeover reaches a connected member; a version 3 peer is never sent one; a fork
+    propagates along A-B-C; the link cap and the stale budget; unauthorised pushes budgeted and a bad signature closing the
+    session. Red-checked per rule.
+
 ## 0.3.1 (2026-12-01)
 
 On SpawnDev.RTC 2.5.10 (SpawnDev.SIPSorcery 10.0.18). Wire-compatible with 0.3.0.

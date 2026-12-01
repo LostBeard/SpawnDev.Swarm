@@ -207,6 +207,12 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>The authenticated peer's device key.</summary>
         public byte[] PeerDevicePublicKey { get; }
 
+        /// <summary>The handshake version the peer announced (0 when not known): which messages it understands.</summary>
+        public ushort PeerVersion { get; init; }
+
+        /// <summary>True when a handler is registered for <paramref name="type"/>.</summary>
+        public bool HasHandler(ushort type) => _handlers.ContainsKey(type);
+
         /// <summary>Completes with the reason when the session closes.</summary>
         public Task<SwarmCloseReason> Closed => _closed.Task;
 

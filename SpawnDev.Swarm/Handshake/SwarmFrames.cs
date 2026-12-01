@@ -48,7 +48,12 @@ namespace SpawnDev.Swarm.Handshake
         // each other here (VersionTooOld) rather than closing mid-session.
         // 3: after Hello both sides send their root rotation chain (Rotations frame), so a member pinned to an older root follows
         // a takeover. The Hello format is unchanged, so a 2 peer still parses a 3 Hello and receives a clean Reject(VersionTooOld).
-        public const ushort CurrentVersion = 3;
+        // 4: the session takes registry pushes (SwarmRegistrySync, service type 18 with the chain); a 3 peer is still accepted
+        // (MinimumSupportedVersion) and is simply never sent one (it would close the session on the unknown type).
+        public const ushort CurrentVersion = 4;
+
+        /// <summary>The oldest version this build still talks to (0.3.0 members announce 3).</summary>
+        public const ushort MinimumSupportedVersion = 3;
 
         /// <summary>Canonical body bytes.</summary>
         public byte[] ToBytes() =>

@@ -51,6 +51,9 @@ namespace SpawnDev.Swarm.Handshake
     /// <summary>The outcome of a handshake.</summary>
     public sealed record SwarmHandshakeResult(HandshakeFailure Failure, string Detail, byte[]? PeerDevicePublicKey, SwarmRole? PeerRole)
     {
+        /// <summary>The handshake version the peer announced (set on success): what the session may send it.</summary>
+        public ushort PeerVersion { get; init; }
+
         /// <summary>True when the peer is authenticated.</summary>
         public bool Succeeded => Failure == HandshakeFailure.None;
     }
@@ -70,7 +73,7 @@ namespace SpawnDev.Swarm.Handshake
         private readonly RegistryVerifier _verifier;
 
         /// <summary>The lowest peer handshake version accepted. A peer never falls back to an older handshake.</summary>
-        public ushort MinimumVersion { get; init; } = SwarmHello.CurrentVersion;
+        public ushort MinimumVersion { get; init; } = SwarmHello.MinimumSupportedVersion;
 
         /// <summary>The version this side announces (settable only so tests can play an old peer).</summary>
         public ushort AnnouncedVersion { get; init; } = SwarmHello.CurrentVersion;
@@ -187,7 +190,7 @@ namespace SpawnDev.Swarm.Handshake
             if (!await SwarmKey.VerifyAsync(_crypto, peer.DevicePublicKey, expected, frame.Body))
                 return Fail(HandshakeFailure.BadProof, "the proof does not verify for this connection");
 
-            return new SwarmHandshakeResult(HandshakeFailure.None, "authenticated", peer.DevicePublicKey, member.Role);
+            return new SwarmHandshakeResult(HandshakeFailure.None, "authenticated", peer.DevicePublicKey, member.Role) { PeerVersion = peer.Version };
         }
 
         private static async Task<SwarmFrame> NextAsync(ISwarmControlChannel channel, CancellationToken ct) =>

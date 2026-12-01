@@ -135,7 +135,10 @@ namespace SpawnDev.Swarm.Relay
         public void Attach(SwarmSession session)
         {
             session.RegisterService(SwarmServiceTypes.Relay, m => OnRelayAsync(session, m.Payload));
-            session.RegisterService(SwarmServiceTypes.RegistrySync, m => OnRegistrySyncAsync(session, m.Payload));
+            // A connector's SwarmRegistrySync may own registry sync on this session already (handshake v4); it answers the same
+            // offers and pushes, so the relayer leaves it there (a type registers once).
+            if (!session.HasHandler(SwarmServiceTypes.RegistrySync))
+                session.RegisterService(SwarmServiceTypes.RegistrySync, m => OnRegistrySyncAsync(session, m.Payload));
             lock (_sessions) _sessions.Add(session);
             _ = session.Closed.ContinueWith(_ => { lock (_sessions) { _sessions.Remove(session); _lastOffer.Remove(session); _offerInFlight.Remove(session); } }, TaskScheduler.Default);
         }
