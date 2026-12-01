@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.5 (2026-12-01)
+
+Wire-compatible with 0.3.4. No Swarm code change.
+
+- On SpawnDev.RTC 2.5.12 (SpawnDev.SIPSorcery 10.0.20). Fixes PLAN item 2a, the intermittent 20 s "SwarmLink: data channels
+  did not open" between two desktop peers (about 1 in 5 full gates).
+  - Cause: the ICE responder answered a check from a remote candidate it already knew, but whose checklist entry was not
+    made yet, with a binding error. The requester then failed its only pair and stopped checking.
+  - Found with 2.5.11's ICE counters; see PLAN-Swarm 2a.
+
 ## 0.3.4 (2026-12-01)
 
 Wire-compatible with 0.3.3. No Swarm code change.
