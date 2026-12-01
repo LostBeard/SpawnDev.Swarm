@@ -111,7 +111,7 @@ namespace SpawnDev.Swarm.Transport
                 if (await Task.WhenAny(all, Task.Delay(timeout)) != all)
                 {
                     // Say WHERE it stuck (a bare timeout once hid the cause on GATEGAMER, 2026-11-29).
-                    static string Pc(string n, IRTCPeerConnection pc) => $"{n}: connection {pc.ConnectionState}, ice {pc.IceConnectionState}, gathering {pc.IceGatheringState}, signaling {pc.SignalingState}";
+                    static string Pc(string n, IRTCPeerConnection pc) => $"{n}: connection {pc.ConnectionState}, ice {pc.IceConnectionState}, gathering {pc.IceGatheringState}, signaling {pc.SignalingState}" + (pc is SpawnDev.RTC.Desktop.DesktopRTCPeerConnection d ? $" [{d.GetIceDiagnostics()}]" : ""); // desktop: candidates and pair states (PLAN-Swarm 2a)
                     static string Done(Task t) => t.IsCompletedSuccessfully ? "open" : t.IsFaulted ? $"faulted ({t.Exception?.InnerException?.Message})" : "not open";
                     throw new TimeoutException($"SwarmLink: data channels did not open within {timeout.TotalSeconds:0} s ({Pc("A", pcA)}; {Pc("B", pcB)}; A ctl {Done(ctlATask)}, A bulk {Done(bulkATask)}, B ctl {Done(bChannels[RtcSwarmControlChannel.Label].Task)}, B bulk {Done(bChannels[SwarmSession.BulkLabel].Task)})");
                 }

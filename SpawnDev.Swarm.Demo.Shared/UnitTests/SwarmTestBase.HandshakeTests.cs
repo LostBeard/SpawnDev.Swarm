@@ -53,7 +53,11 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             await pcA.SetRemoteDescription(answer);
             if (dcA.ReadyState == "open") aOpen.TrySetResult();
             var both = Task.WhenAll(aOpen.Task, dcB.Task);
-            if (await Task.WhenAny(both, Task.Delay(20000)) != both) throw new Exception("swarm-ctl did not open within 20 s");
+            if (await Task.WhenAny(both, Task.Delay(20000)) != both)
+            {
+                static string D(string n, IRTCPeerConnection pc) => $"{n}: connection {pc.ConnectionState}, ice {pc.IceConnectionState}" + (pc is SpawnDev.RTC.Desktop.DesktopRTCPeerConnection d ? $" [{d.GetIceDiagnostics()}]" : "");
+                throw new Exception($"swarm-ctl did not open within 20 s ({D("A", pcA)}; {D("B", pcB)})"); // PLAN-Swarm 2a diagnostics
+            }
             return new Link { PcA = pcA, PcB = pcB, A = new RtcSwarmControlChannel(pcA, dcA), B = new RtcSwarmControlChannel(pcB, await dcB.Task) };
         }
 

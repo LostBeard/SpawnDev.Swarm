@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.12 (2026-12-01)
+
+On SpawnDev.RTC 2.5.4 (SpawnDev.SIPSorcery 10.0.15) and SpawnDev.SpawnJS.Cryptography 2.2.1 (2.2.0's DLL carried assembly
+version 2.1.6.0; same code). Interoperates with 0.2.x.
+
+- RTC 2.5.4: a desktop `Send` on a data channel that is not open now throws instead of dropping the message. Swarm already checks
+  `ReadyState == "open"` before every send.
+
+- Diagnostics for PLAN-Swarm item 2a: a `SwarmLink.ConnectAsync` whose data channels do not open now includes each desktop
+  connection's ICE candidates and candidate-pair states (`DesktopRTCPeerConnection.GetIceDiagnostics`) in its TimeoutException, as
+  does the handshake tests' link helper. 2a (in-process links failing ICE on both sides, only while the browser lane runs) failed 2
+  of 3 release-gate runs of 0.2.11; the next occurrence will say which pairs were checked and whether anything came back.
+
 ## 0.2.11 (2026-12-01)
 
 Additive; interoperates with 0.2.x.
