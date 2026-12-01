@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.11 (2026-12-01)
+
+Additive; interoperates with 0.2.x.
+
+- `RegistryVerifier.Accepted`: raised after a registry is adopted as `Current` (always strictly newer), whichever path delivered it:
+  a handshake, pairing, relayed sync or the app. A member that only kept registries handed to it directly restarted with an older
+  one and refused newer devices until sync caught up (Lore, SpawnGen browser members). Raised synchronously; a throwing listener is
+  isolated and never fails the accepting path. Tests `Registry_AcceptedEvent_OncePerAdoptedRegistry` and
+  `Registry_AcceptedEvent_RaisedWhenAHandshakeDeliversANewerRegistry` (both lanes), red-checked.
+
 ## 0.2.10 (2026-11-30)
 
 Additive; interoperates with 0.2.x. On SpawnDev.RTC 2.5.3 and SpawnDev.SpawnJS.Cryptography 2.2.0 (was 2.1.6).

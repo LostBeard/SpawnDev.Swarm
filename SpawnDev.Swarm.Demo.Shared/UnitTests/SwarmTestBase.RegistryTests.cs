@@ -1,5 +1,6 @@
 using SpawnDev.Swarm.Identity;
 using SpawnDev.Swarm.Registry;
+using SpawnDev.Swarm.Transport;
 using SpawnDev.UnitTesting;
 
 namespace SpawnDev.Swarm.Demo.Shared.UnitTests
@@ -77,6 +78,51 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             await ExpectDecision(h.Device, (reg with { Signature = badSig }).ToWire(), RegistryDecision.BadSignature, "flipped signature byte");
             var promoted = reg with { Members = new[] { Member(new byte[32], SwarmRole.Owner) } };
             await ExpectDecision(h.Device, promoted.ToWire(), RegistryDecision.BadSignature, "role changed after signing");
+        }
+
+        /// <summary>
+        /// RegistryVerifier.Accepted (0.2.11): raised once for each adopted registry, with that registry, and never for a refused one (equal or
+        /// older sequence, bad signature). A throwing listener does not fail the accept.
+        /// </summary>
+        [TestMethod]
+        public async Task Registry_AcceptedEvent_OncePerAdoptedRegistry()
+        {
+            var h = await NewHiveAsync();
+            var seen = new List<ulong>();
+            h.Device.Accepted += r => seen.Add(r.Seq);
+            h.Device.Accepted += _ => throw new InvalidOperationException("a listener that throws");
+            var r1 = await SwarmRegistry.CreateSignedAsync(h.Root, h.HiveId, 1, Array.Empty<SwarmMember>(), new[] { Owner(h.Root) }, NoRevocations);
+            var r2 = await SwarmRegistry.CreateSignedAsync(h.Root, h.HiveId, 2, new[] { Member(new byte[32]) }, new[] { Owner(h.Root) }, NoRevocations);
+            await ExpectDecision(h.Device, r1.ToWire(), RegistryDecision.Accepted, "seq 1");
+            await ExpectDecision(h.Device, r1.ToWire(), RegistryDecision.NotNewer, "seq 1 again");
+            var bad = (byte[])r2.Signature.Clone(); bad[0] ^= 1;
+            await ExpectDecision(h.Device, (r2 with { Signature = bad }).ToWire(), RegistryDecision.BadSignature, "seq 2, bad signature");
+            await ExpectDecision(h.Device, r2.ToWire(), RegistryDecision.Accepted, "seq 2");
+            Expect(seen.SequenceEqual(new ulong[] { 1, 2 }), $"Accepted fired for [{string.Join(",", seen)}], expected [1,2]");
+        }
+
+        /// <summary>
+        /// The path Lore's members use: a device holding registry 1 connects to one holding registry 2, and the handshake hands it the newer
+        /// one. Its verifier's Accepted fires with registry 2, so the app can keep it for the next start.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Registry_AcceptedEvent_RaisedWhenAHandshakeDeliversANewerRegistry()
+        {
+            var h = await NewHiveAsync();
+            var a = await SwarmKey.GenerateAsync(Crypto);
+            var b = await SwarmKey.GenerateAsync(Crypto);
+            var members = new[] { new SwarmMember(a.PublicKey, SwarmRole.Worker, 10, "a", 1), new SwarmMember(b.PublicKey, SwarmRole.Worker, 10, "b", 1) };
+            var r1 = await SwarmRegistry.CreateSignedAsync(h.Root, h.HiveId, 1, members, new[] { Owner(h.Root) }, NoRevocations);
+            var r2 = await SwarmRegistry.CreateSignedAsync(h.Root, h.HiveId, 2, members, new[] { Owner(h.Root) }, NoRevocations);
+            var va = new RegistryVerifier(Crypto, h.HiveId, h.Root.PublicKey);
+            Expect(await va.AcceptAsync(r2.ToWire()) == RegistryDecision.Accepted, "a's registry 2");
+            var vb = new RegistryVerifier(Crypto, h.HiveId, h.Root.PublicKey);
+            Expect(await vb.AcceptAsync(r1.ToWire()) == RegistryDecision.Accepted, "b's registry 1");
+            var learned = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+            vb.Accepted += r => learned.TrySetResult(r.Seq);
+            using var link = await SwarmLink.ConnectAsync(Crypto, a, va, b, vb);
+            var got = await Task.WhenAny(learned.Task, Task.Delay(10000)) == learned.Task ? learned.Task.Result : 0UL;
+            Expect(got == 2 && vb.Current!.Seq == 2, $"b did not raise Accepted for registry 2 from the handshake (got {got}, b holds seq {vb.Current?.Seq})");
         }
 
         /// <summary>An equal or lower sequence is rejected once a registry is current.</summary>

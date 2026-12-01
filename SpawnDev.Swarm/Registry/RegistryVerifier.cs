@@ -54,6 +54,14 @@ namespace SpawnDev.Swarm.Registry
             PinnedRoot = (byte[])pinnedRoot.Clone();
         }
 
+        /// <summary>
+        /// Raised after a registry is adopted as <see cref="Current"/> (always strictly newer than the one before), whichever path delivered
+        /// it: a handshake, pairing, relayed sync or the app. Lets an app keep the newest registry for its next start (a member that only
+        /// kept registries handed to it directly restarted with an older one; Lore, 2026-12-01). Raised synchronously on the accepting
+        /// path: handlers must return quickly and not throw (an exception is swallowed so it never fails that path).
+        /// </summary>
+        public event Action<SwarmRegistry>? Accepted;
+
         /// <summary>Checks a registry against every rule and adopts it as <see cref="Current"/> only when all pass.</summary>
         public async Task<RegistryDecision> AcceptAsync(byte[] registryWire)
         {
@@ -62,7 +70,15 @@ namespace SpawnDev.Swarm.Registry
             catch (CanonicalFormatException) { return RegistryDecision.Malformed; }
 
             var decision = await EvaluateAsync(candidate);
-            if (decision == RegistryDecision.Accepted) Current = candidate;
+            if (decision == RegistryDecision.Accepted)
+            {
+                Current = candidate;
+                if (Accepted is { } accepted)
+                    foreach (Action<SwarmRegistry> handler in accepted.GetInvocationList())
+                    {
+                        try { handler(candidate); } catch { } // a listener never fails the path that delivered the registry
+                    }
+            }
             return decision;
         }
 
