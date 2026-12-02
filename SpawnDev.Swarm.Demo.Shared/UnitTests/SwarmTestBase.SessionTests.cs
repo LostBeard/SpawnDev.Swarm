@@ -128,6 +128,47 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// The bulk channel's close seen BEFORE the peer's goodbye (Data's hive-m1-test: a host that closed was reported as
+        /// ChannelClosed): a peer closing its session sends its goodbye on the control channel and closes both, and the two SCTP
+        /// streams have no order between them. A's bulk channel closes first; B's goodbye follows 100 ms later; A's reason must
+        /// be RemoteClosed, not ChannelClosed.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_BulkClosedBeforeGoodbye_StillRemoteClosed()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.A.Start(); p.B.Start();
+            p.A.CloseBulkChannelForTest();
+            await Task.Delay(100);
+            Expect(!p.A.Closed.IsCompleted, $"A settled its close reason ({(p.A.Closed.IsCompleted ? p.A.Closed.Result.ToString() : "")}) before the peer's goodbye could arrive");
+            p.B.Close();
+            var reason = await Within(p.A.Closed, 5000, "A's session to close");
+            Expect(reason == SwarmCloseReason.RemoteClosed, $"expected RemoteClosed (the goodbye came within the grace), got {reason}");
+        }
+
+        /// <summary>
+        /// While the reason settles (Data): once the bulk channel has closed, a send fails AT ONCE, not after the grace, and with no
+        /// goodbye the session closes ChannelClosed when the grace ends.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_BulkClosed_SendFailsAtOnce_ThenChannelClosed()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.B.Register(0x165, SwarmRole.Worker, _ => Task.CompletedTask);
+            p.A.Start(); p.B.Start();
+            p.A.CloseBulkChannelForTest();
+            await Task.Delay(50);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var threw = false;
+            try { await p.A.SendAsync(0x165, new byte[] { 1 }); } catch (InvalidOperationException) { threw = true; }
+            sw.Stop();
+            Expect(threw, "a send on the control channel succeeded after the bulk channel closed");
+            Expect(sw.ElapsedMilliseconds < 200, $"the send took {sw.ElapsedMilliseconds} ms to fail: it waited for the grace");
+            var reason = await Within(p.A.Closed, 5000, "A's session to close after the grace");
+            Expect(reason == SwarmCloseReason.ChannelClosed, $"expected ChannelClosed with no goodbye, got {reason}");
+        }
+
+        /// <summary>
         /// A closes its session (its peer connection stays up): B's session closes within 5 s with RemoteClosed and A's
         /// reason. Closing a data channel is local only on desktop (no SCTP stream reset), so this is the session's goodbye
         /// frame at work (Data, 2026-11-29).

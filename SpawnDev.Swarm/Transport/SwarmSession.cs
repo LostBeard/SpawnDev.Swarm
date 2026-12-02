@@ -240,7 +240,7 @@ namespace SpawnDev.Swarm.Transport
             _bulkWrapper = bulk;
             _channels = new[] { control.DataChannel, bulk.DataChannel };
             _channels[0].OnClose += () => Close(SwarmCloseReason.ChannelClosed);
-            _channels[1].OnClose += () => Close(SwarmCloseReason.ChannelClosed);
+            _channels[1].OnClose += OnBulkClosed;
             _pc = control.PeerConnection;
             _pc.OnConnectionStateChange += OnConnectionState;
         }
@@ -378,7 +378,7 @@ namespace SpawnDev.Swarm.Transport
 
         private async Task SendEnvelopeAsync(SwarmChannelKind channel, ushort type, byte[] msgId, ReadOnlyMemory<byte> payload, CancellationToken ct)
         {
-            if (_closed.Task.IsCompleted) throw new InvalidOperationException($"The session is closed ({_closed.Task.Result}).");
+            ThrowIfStopped();
             var dc = _channels[(int)channel];
             while (dc.BufferedAmount > HighWaterBytes)
             {
@@ -389,9 +389,9 @@ namespace SpawnDev.Swarm.Transport
                 {
                     if (dc.BufferedAmount <= HighWaterBytes) break;
                     // The event is the fast path; the short timeout re-checks in case an event was missed.
-                    await Task.WhenAny(drained.Task, Task.Delay(50, ct), _closed.Task);
+                    await Task.WhenAny(drained.Task, Task.Delay(50, ct), _closed.Task, _stopping.Task);
                     ct.ThrowIfCancellationRequested();
-                    if (_closed.Task.IsCompleted) throw new InvalidOperationException($"The session is closed ({_closed.Task.Result}).");
+                    ThrowIfStopped();
                 }
                 finally { dc.OnBufferedAmountLow -= OnLow; }
             }
@@ -402,12 +402,12 @@ namespace SpawnDev.Swarm.Transport
             {
                 var signal = Volatile.Read(ref _creditSignal[ch]);
                 if (Interlocked.Read(ref _sendCredit[ch]) > 0) break;
-                await Task.WhenAny(signal.Task, _closed.Task).WaitAsync(ct);
-                if (_closed.Task.IsCompleted) throw new InvalidOperationException($"The session is closed ({_closed.Task.Result}).");
+                await Task.WhenAny(signal.Task, _closed.Task, _stopping.Task).WaitAsync(ct);
+                ThrowIfStopped();
             }
             lock (_wireLocks[ch])
             {
-                if (_closed.Task.IsCompleted) throw new InvalidOperationException($"The session is closed ({_closed.Task.Result}).");
+                ThrowIfStopped();
                 var seq = ++_sendSeq[ch];
                 var bytes = new CanonicalWriter().U16(type).Bytes(msgId).U64(seq).Bytes(payload.Span).ToArray();
                 if (dc.ReadyState != "open") throw new InvalidOperationException($"The data channel is {dc.ReadyState}.");
@@ -616,12 +616,55 @@ namespace SpawnDev.Swarm.Transport
             return true;
         }
 
+        /// <summary>
+        /// How long, after the BULK channel closes while the control channel is still open, the session waits for the peer's goodbye
+        /// before settling on <see cref="SwarmCloseReason.ChannelClosed"/>. A peer closing its session sends its goodbye on the control
+        /// channel and then closes both, and the two are separate SCTP streams with no order between them, so the bulk channel's
+        /// close can be handled first; the goodbye then still arrives and the reason is <see cref="SwarmCloseReason.RemoteClosed"/>
+        /// (Data's hive-m1-test saw ChannelClosed for a host that closed). Only the REASON waits: sends fail at once (Data).
+        /// </summary>
+        public TimeSpan ChannelCloseGrace { get; init; } = TimeSpan.FromMilliseconds(500);
+
+        // Set when the session stops sending: at its close, or when the bulk channel closed and the reason is still settling.
+        private readonly TaskCompletionSource _stopping = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private void OnBulkClosed()
+        {
+            if (_closed.Task.IsCompleted) return;
+            if (_channels[0].ReadyState != "open") { Close(SwarmCloseReason.ChannelClosed); return; }
+            Stop();
+            _ = Task.Delay(ChannelCloseGrace).ContinueWith(_ => Close(SwarmCloseReason.ChannelClosed), TaskScheduler.Default);
+        }
+
+        // Stops sending now: every send fails, and a sender waiting for credit or for the buffer to drain wakes and fails.
+        private void Stop()
+        {
+            if (!_stopping.TrySetResult()) return;
+            foreach (var s in _creditSignal) s.TrySetResult();
+        }
+
+        private void ThrowIfStopped()
+        {
+            if (_closed.Task.IsCompleted) throw new InvalidOperationException($"The session is closed ({_closed.Task.Result}).");
+            if (_stopping.Task.IsCompleted) throw new InvalidOperationException("The session is closing: a data channel closed.");
+        }
+
+        /// <summary>
+        /// Tests only: closes this side's bulk channel, so its close event fires here as it does when the peer's close reaches the
+        /// bulk stream first (desktop channel closes are local only, so the peer cannot be made to do it on both lanes).
+        /// </summary>
+        internal void CloseBulkChannelForTest()
+        {
+            try { _channels[1].Close(); } catch { }
+        }
+
         /// <summary>Closes the session and both channels.</summary>
         public void Close() => Close(SwarmCloseReason.Local);
 
         private void Close(SwarmCloseReason reason)
         {
             if (!_closed.TrySetResult(reason)) return;
+            _stopping.TrySetResult();
             _pc.OnConnectionStateChange -= OnConnectionState;
             // Tell the peer, unless it already knows or cannot hear: its own goodbye, a dead connection, or a closed channel.
             if (reason is not (SwarmCloseReason.RemoteClosed or SwarmCloseReason.ConnectionLost or SwarmCloseReason.ChannelClosed or SwarmCloseReason.PeerUnresponsive))

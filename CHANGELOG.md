@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.8 (2026-12-01)
+
+Wire-compatible with 0.3.7.
+
+- **Fix: a peer that closed its session could be reported `ChannelClosed` instead of `RemoteClosed`** (Data, SpawnDev.AI
+  hive-m1-test, intermittent).
+  - A closing session sends its goodbye on the control channel and then closes both channels. They are separate SCTP streams
+    with no order between them, so the bulk channel's close could be handled before the goodbye arrived.
+  - Now, when the bulk channel closes while the control channel is still open, the session STOPS at once: every send fails, and
+    a sender waiting for credit or buffer space wakes and fails. Only the reason waits, up to `ChannelCloseGrace` (500 ms), for
+    the goodbye: `RemoteClosed` if it comes, `ChannelClosed` otherwise. The control channel's own close still settles at once,
+    because its goodbye always arrives before it.
+  - Tests `Session_BulkClosedBeforeGoodbye_StillRemoteClosed` and `Session_BulkClosed_SendFailsAtOnce_ThenChannelClosed` (both
+    lanes).
+
 ## 0.3.7 (2026-12-01)
 
 Wire-compatible with 0.3.6.
