@@ -139,12 +139,18 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>How long after adopting a registry the sessions of peers it revokes or no longer lists are closed (default 1 s).</summary>
         public TimeSpan RevocationGrace { get; init; } = TimeSpan.FromSeconds(1);
 
+        // This device is no longer in the hive. The sync has just pushed the registry that removed it to every open session; the
+        // close waits the same grace as a revocation so that push can leave (an owner leaving its hive: Lore). Then every session
+        // closes and RemovedFromHive is raised (the sessions are closed when the event fires).
         private void OnRemovedFromHive()
         {
-            SwarmSession[] sessions;
-            lock (_lock) sessions = _sessions.ToArray();
-            foreach (var s in sessions) { try { s.Close(); } catch { } }
-            try { RemovedFromHive?.Invoke(); } catch { }
+            _ = Task.Delay(RevocationGrace).ContinueWith(_ =>
+            {
+                SwarmSession[] sessions;
+                lock (_lock) sessions = _sessions.ToArray();
+                foreach (var s in sessions) { try { s.Close(); } catch { } }
+                try { RemovedFromHive?.Invoke(); } catch { }
+            }, TaskScheduler.Default);
         }
 
         /// <summary>
@@ -262,9 +268,13 @@ namespace SpawnDev.Swarm.Transport
             OnHandshakeFailed?.Invoke(result);
         }
 
+        private int _disposed;
+
         /// <inheritdoc/>
+        /// <remarks>Safe to call more than once (an app may dispose from its RemovedFromHive handler and again on shutdown).</remarks>
         public async ValueTask DisposeAsync()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             if (_client != null)
             {
                 try { await _client.AnnounceAsync(_room, new AnnounceOptions { Event = "stopped" }); } catch { }

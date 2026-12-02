@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.6 (2026-12-01)
+
+Wire-compatible with 0.3.5.
+
+- **Fix: an owner leaving its hive now tells the other members** (Lore, found in SpawnGen's browser-owner drive).
+  - A device that adopts a registry removing ITSELF (only an owner can sign one that removes the owner) used to close every
+    session at once and push nothing. So the members never learned it had left, and kept listing it.
+  - Now it pushes that registry to its open sessions first. `SwarmConnector` then waits `RevocationGrace` (1 s, as for a
+    revocation) before closing its sessions and raising `RemovedFromHive`. The sessions are still closed when the event fires.
+  - The same applies to a member removed by a push: it forwards the registry before going. Every receiver verifies it, and
+    one that already holds it only charges the sender's budget.
+- `SwarmConnector.DisposeAsync` is safe to call more than once, for example from a `RemovedFromHive` handler and again on
+  shutdown.
+- Test `Push_SelfRemoval_ReachesPeersBeforeClosing` (both lanes). In it, A stops when told it left, as an app does, so only the
+  push can tell B. Red-checked twice: no push before leaving, and closing at once without the grace.
+
 ## 0.3.5 (2026-12-01)
 
 Wire-compatible with 0.3.4. No Swarm code change.

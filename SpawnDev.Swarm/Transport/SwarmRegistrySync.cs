@@ -87,8 +87,14 @@ namespace SpawnDev.Swarm.Transport
             {
                 bool first;
                 lock (_lock) { first = !_removed; _removed = true; }
-                if (first) { try { RemovedFromHive?.Invoke(); } catch { } }
-                return; // a removed device pushes nothing
+                if (!first) return;
+                // Pass the registry that removes this device on before going (Lore, 2026-12-01). An owner leaving its hive signs
+                // a registry without its own device and adopts it HERE first: without this push its sessions closed at once and
+                // no member learned it had left. Any device may forward a genuine registry (every receiver verifies it); the
+                // connector closes this device's sessions after its RevocationGrace, so the push has time to leave.
+                PushToAll(ChainAndRegistry(null));
+                try { RemovedFromHive?.Invoke(); } catch { }
+                return;
             }
             PushToAll(ChainAndRegistry(null));
         }

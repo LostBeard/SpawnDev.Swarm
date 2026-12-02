@@ -70,6 +70,31 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// An owner LEAVING its hive (Lore, 2026-12-01): A adopts a registry without its own device, which only an owner can sign. A
+        /// pushes it to B before closing, so B learns A left (B holds the registry and closes its session with A); A is told it was
+        /// removed and its sessions close. Before, A closed at once and B never heard.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Push_SelfRemoval_ReachesPeersBeforeClosing()
+        {
+            var s = await NewSwarmAsync();
+            var a = await SwarmKey.GenerateAsync(Crypto);
+            var b = await SwarmKey.GenerateAsync(Crypto);
+            await using var p = await ConnectPairAsync(s, a, b, await RegistryAsync(s, 1, new[] { Member(a.PublicKey), Member(b.PublicKey) }));
+            var removed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var aClosedWhenTold = false;
+            // A leaving owner stops when told it left, as an app does. Without that, A's running connector would hand B the registry in
+            // the handshake of a reconnect, and this test could not tell that from the push.
+            p.A.RemovedFromHive += () => { aClosedWhenTold = Only(p.SA).Closed.IsCompleted; removed.TrySetResult(); _ = p.A.DisposeAsync().AsTask(); };
+            var r2 = await RegistryAsync(s, 2, new[] { Member(b.PublicKey) }, new[] { new SwarmRevocation(a.PublicKey, 2, "left the hive") });
+            Expect(await p.VA.AcceptAsync(r2.ToWire()) == RegistryDecision.Accepted, "A refused the registry that removes it");
+            Expect(await Task.WhenAny(removed.Task, Task.Delay(5000)) == removed.Task, "A was not told it left");
+            Expect(aClosedWhenTold, "A's session was still open when it was told it left");
+            await WaitForAsync(() => p.VB.Current?.Seq == 2, 10000, "B to learn A left (only A's push before leaving can tell it: A has stopped)");
+            Expect(await Task.WhenAny(Only(p.SB).Closed, Task.Delay(5000)) == Only(p.SB).Closed, "B kept its session with the departed A");
+        }
+
+        /// <summary>
         /// A registry that simply no longer lists B (no revocation entry) closes A's session with B: A re-checks its sessions on every
         /// adoption (Data: removed, not only revoked). B here is a version 3 member that never receives the push, so the close can
         /// only come from A's own re-check (a pushed-to B would close itself and hide it).
