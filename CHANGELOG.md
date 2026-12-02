@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.9 (2026-12-02)
+
+Wire-compatible with 0.3.8.
+
+- **Fix: a device that shut down left its peers to see `ChannelClosed` instead of `RemoteClosed`** (Data, SpawnDev.AI
+  hive-m1-test: the browser client of a desktop host that closed, about 1 run in 4 on 0.3.8).
+  - `SwarmConnector.DisposeAsync`, which `HiveMember.DisposeAsync` calls, disposed the room handler and its connections without
+    closing the sessions, so no goodbye was ever sent. 0.3.8's grace could not help: there was no goodbye to wait for.
+  - Now it closes every open session first (each sends its goodbye), waits `GoodbyeFlush` (250 ms, a precaution for slow
+    links), then closes the connections.
+- Test `Connector_Dispose_PeerSeesRemoteClosed` (both lanes). It is red without closing the sessions first (B saw
+  ChannelClosed, 3 of 3). The 250 ms wait itself could not be shown necessary on the loopback test lanes: the goodbye arrives
+  without it there.
+
 ## 0.3.8 (2026-12-01)
 
 Wire-compatible with 0.3.7.

@@ -270,11 +270,23 @@ namespace SpawnDev.Swarm.Transport
 
         private int _disposed;
 
+        /// <summary>
+        /// How long <see cref="DisposeAsync"/> waits after closing its sessions (each sends its goodbye) before the room handler closes
+        /// the connections. A precaution for slow links: on the test lanes' loopback the goodbye arrives without it. Default 250 ms.
+        /// </summary>
+        public TimeSpan GoodbyeFlush { get; init; } = TimeSpan.FromMilliseconds(250);
+
         /// <inheritdoc/>
         /// <remarks>Safe to call more than once (an app may dispose from its RemovedFromHive handler and again on shutdown).</remarks>
         public async ValueTask DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            // Close the sessions FIRST, so each peer gets a goodbye (RemoteClosed) instead of seeing the connections drop; then
+            // give the goodbyes GoodbyeFlush to leave before the room handler closes the connections.
+            SwarmSession[] open;
+            lock (_lock) open = _sessions.Where(s => !s.Closed.IsCompleted).ToArray();
+            foreach (var s in open) { try { s.Close(); } catch { } }
+            if (open.Length > 0) await Task.Delay(GoodbyeFlush);
             if (_client != null)
             {
                 try { await _client.AnnounceAsync(_room, new AnnounceOptions { Event = "stopped" }); } catch { }

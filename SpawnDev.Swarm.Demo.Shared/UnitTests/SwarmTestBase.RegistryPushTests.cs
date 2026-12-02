@@ -130,6 +130,24 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             await WaitForAsync(() => p.VB.Current?.Seq == 2, 10000, "B to hold the new root's registry");
         }
 
+        /// <summary>
+        /// A device that shuts down (its connector disposed, as HiveMember.DisposeAsync does) says goodbye: its peer's session closes
+        /// RemoteClosed. Before, the connector disposed its connections without closing the sessions, and a session closed here
+        /// had its connection closed at once, dropping the goodbye still queued, so the peer saw only its channels drop
+        /// (ChannelClosed or ConnectionLost; Data's hive-m1-test, a browser client of a desktop host that closed).
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Connector_Dispose_PeerSeesRemoteClosed()
+        {
+            var s = await NewSwarmAsync();
+            var a = await SwarmKey.GenerateAsync(Crypto);
+            var b = await SwarmKey.GenerateAsync(Crypto);
+            await using var p = await ConnectPairAsync(s, a, b, await RegistryAsync(s, 1, new[] { Member(a.PublicKey), Member(b.PublicKey) }));
+            await p.A.DisposeAsync();
+            var reason = await Within(Only(p.SB).Closed, 15000, "B's session to close after A shut down");
+            Expect(reason == SwarmCloseReason.RemoteClosed, $"B saw {reason} ({Only(p.SB).CloseDetail}), expected RemoteClosed: A shut down without a goodbye that arrived");
+        }
+
         /// <summary>A peer that announced handshake 3 (a 0.3.0 member) is never sent a push: its session stays open (no UnknownType close).</summary>
         [TestMethod(Timeout = 90_000)]
         public async Task Push_NeverSentToAVersion3Peer()
