@@ -128,6 +128,21 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// A session loop that fails is never silent (Data, 2026-12-02): the heartbeat loop throws, and the session closes LoopFailed with
+        /// CloseDetail naming the loop, at once. Before, the loop's task was not observed, so it died unseen and a vanished peer was then
+        /// never detected; the session just stayed open.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_HeartbeatLoopFails_ClosesLoopFailed()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.A.Start(); p.B.Start();
+            p.A.ThrowInHeartbeatForTest = true;
+            var reason = await Within(p.A.Closed, 5000, "A's session to close when its heartbeat loop failed");
+            Expect(reason == SwarmCloseReason.LoopFailed && p.A.CloseDetail?.Contains("heartbeat loop") == true, $"expected LoopFailed naming the heartbeat loop, got {reason} ({p.A.CloseDetail})");
+        }
+
+        /// <summary>
         /// The bulk channel's close seen BEFORE the peer's goodbye (Data's hive-m1-test: a host that closed was reported as
         /// ChannelClosed): a peer closing its session sends its goodbye on the control channel and closes both, and the two SCTP
         /// streams have no order between them. A's bulk channel closes first; B's goodbye follows 100 ms later; A's reason must

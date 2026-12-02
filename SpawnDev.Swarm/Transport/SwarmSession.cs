@@ -57,6 +57,12 @@ namespace SpawnDev.Swarm.Transport
         /// would hang before it could be re-sent elsewhere (Data, 2026-11-29).
         /// </summary>
         PeerUnresponsive,
+        /// <summary>
+        /// One of the session's own loops (the heartbeat, or a channel's receive pump) ended with an exception;
+        /// <see cref="SwarmSession.CloseDetail"/> names it. Before, such a loop died silently: a dead heartbeat loop meant a peer
+        /// that vanished was never detected (Data, 2026-12-02: a session that stayed open 30 s after its peer's connection closed).
+        /// </summary>
+        LoopFailed,
     }
 
     /// <summary>
@@ -312,11 +318,12 @@ namespace SpawnDev.Swarm.Transport
             _controlWrapper.HandOff(m => Enqueue(SwarmChannelKind.Control, m));
             _bulkWrapper.HandOff(m => Enqueue(SwarmChannelKind.Bulk, m));
             Volatile.Write(ref _lastHeard, TimeProvider.GetTimestamp());
-            _pump = Task.WhenAll(Task.Run(() => PumpAsync(SwarmChannelKind.Control)), Task.Run(() => PumpAsync(SwarmChannelKind.Bulk)));
+            _pump = Task.WhenAll(Observed(Task.Run(() => PumpAsync(SwarmChannelKind.Control)), "the control channel's receive pump"),
+                Observed(Task.Run(() => PumpAsync(SwarmChannelKind.Bulk)), "the bulk channel's receive pump"));
             if (HeartbeatInterval > TimeSpan.Zero)
             {
                 if (MissedBeatsBeforeClose < 2) throw new InvalidOperationException("MissedBeatsBeforeClose must be at least 2.");
-                _heartbeat = Task.Run(HeartbeatLoopAsync);
+                _heartbeat = Observed(Task.Run(HeartbeatLoopAsync), "the heartbeat loop");
             }
             // Open the rest of the window.
             if (ReceiveWindowFrames > InitialCreditFrames)
@@ -439,6 +446,22 @@ namespace SpawnDev.Swarm.Transport
             SendCredit(channel, n);
         }
 
+        // A loop that ends with an exception closes the session (LoopFailed, CloseDetail names it) instead of dying unseen.
+        // Returns the loop itself (the continuation is only for its fault).
+        private Task Observed(Task loop, string what)
+        {
+            _ = loop.ContinueWith(t =>
+            {
+                var ex = t.Exception!.GetBaseException();
+                CloseDetail = $"{what} failed: {ex.GetType().Name}: {ex.Message}";
+                Close(SwarmCloseReason.LoopFailed);
+            }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            return loop;
+        }
+
+        /// <summary>Tests only: the heartbeat loop throws on its next round, as an unexpected failure would.</summary>
+        internal bool ThrowInHeartbeatForTest { get; set; }
+
         private async Task HeartbeatLoopAsync()
         {
             var silence = HeartbeatInterval * MissedBeatsBeforeClose;
@@ -446,6 +469,7 @@ namespace SpawnDev.Swarm.Transport
             {
                 await Task.WhenAny(Task.Delay(HeartbeatInterval, TimeProvider), _closed.Task);
                 if (_closed.Task.IsCompleted) return;
+                if (ThrowInHeartbeatForTest) throw new InvalidOperationException("test: heartbeat loop failure");
                 if (!SuppressHeartbeat && !SuppressHeartbeatTimer) SendHeartbeat(echo: false);
                 if (TimeProvider.GetElapsedTime(Volatile.Read(ref _lastHeard)) > silence)
                 {

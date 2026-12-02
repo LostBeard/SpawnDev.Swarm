@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.10 (2026-12-02)
+
+Wire-compatible with 0.3.9. An older peer shows the new close reason as its number.
+
+- **A session loop that fails is no longer silent.** The heartbeat loop and the two channels' receive pumps ran as tasks nothing
+  observed, so an exception ended a loop unseen. A dead heartbeat loop meant a vanished peer was never detected: the session
+  just stayed open.
+  - Now a faulted loop closes the session with the new `SwarmCloseReason.LoopFailed`, and `CloseDetail` names the loop and the
+    exception.
+  - This adds diagnostics, not a fix of a known failure: Data's intermittent hive-failover-unit, where a session stayed open
+    30 s after its peer's connection closed under load, is still being caught. If a dead heartbeat loop is its cause, it now
+    shows as LoopFailed.
+- Test `Session_HeartbeatLoopFails_ClosesLoopFailed` (both lanes). It is red without the close: the session stays open.
+
 ## 0.3.9 (2026-12-02)
 
 Wire-compatible with 0.3.8.
