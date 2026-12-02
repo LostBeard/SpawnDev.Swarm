@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.7 (2026-12-01)
+
+Wire-compatible with 0.3.6.
+
+- **Fix: a member that started before meeting anyone could claim the lease alone (a startup split-brain)** (Data's 3-machine
+  Hive M2, 2026-12-01).
+  - A member that had heard no lease claimed after one lease duration, at its rank among the members it was CONNECTED to.
+    Not yet meshed, it ranked itself first, claimed, and its Hive node planned the hive alone while the real coordinator was
+    planning it too.
+  - That run sent one host a share of the whole shared device while another held half of it: 12732 MB promised on an
+    8488 MB device for about 0.8 s.
+  - Now, until a member has heard any lease, it counts every eligible member the REGISTRY ranks above it, connected or not.
+    So it waits k x `ClaimStagger` beyond the first lease duration and meets them first.
+  - Once a lease has been heard, rank is among online members again, so an offline top member cannot stall the hive. A truly
+    lone member still claims, later.
+  - SpawnDev.Hive 0.3.4 adds the safety net, which holds whatever the timing: a coordinator with a partial view never grows a
+    share.
+- `SwarmCoordinator.Registry`: the registry the member holds now, for layers that need to know who MAY be in the hive.
+- Test `Lease_StartedBeforeMeeting_WaitsForHigherRankedRegistryMember` (both lanes). It is red without the rule: B claims
+  before it has met anyone.
+
 ## 0.3.6 (2026-12-01)
 
 Wire-compatible with 0.3.5.

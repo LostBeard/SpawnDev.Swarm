@@ -159,6 +159,12 @@ namespace SpawnDev.Swarm.Coordination
         /// <summary>The current term (the highest this member has accepted or claimed).</summary>
         public ulong Term { get { lock (_sessions) return _highestTerm; } }
 
+        /// <summary>
+        /// The registry this member's verifier holds now (its members and roles), or null before it holds one. For layers that need
+        /// to know who MAY be in the hive, not only who is connected (SpawnDev.Hive's partial-view rule).
+        /// </summary>
+        public SwarmRegistry? Registry => _verifier.Current;
+
         /// <summary>True while this device holds a valid lease.</summary>
         public bool IsCoordinator
         {
@@ -521,6 +527,14 @@ namespace SpawnDev.Swarm.Coordination
         private int RankPosition()
         {
             var me = _deviceKey.PublicKey;
+            // Until this member has heard ANY lease it counts every eligible member the registry ranks above it, connected or not, so a
+            // member that started before meeting anyone waits for them instead of claiming alone. Before this it ranked itself first
+            // among the zero members it could see and planned the hive alone, while the real coordinator was planning it too: Data's
+            // 3-machine M2 (2026-12-01) saw a share of the whole device sent that way, over-committing it. Once a lease has been heard
+            // the rank is among ONLINE members again, so an offline top member cannot stall the hive. A truly lone member still
+            // claims, k x ClaimStagger later.
+            if (_current == null && _verifier.Current is { } reg)
+                return reg.Members.Count(m => !IsMe(m.DevicePublicKey) && IsEligible(m.DevicePublicKey) && Compare(m.DevicePublicKey, me) < 0);
             var position = 0;
             var seen = new HashSet<string>();
             foreach (var s in _sessions)

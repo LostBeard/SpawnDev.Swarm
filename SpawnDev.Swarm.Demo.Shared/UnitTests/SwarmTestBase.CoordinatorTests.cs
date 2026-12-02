@@ -160,6 +160,32 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// A member that starts before meeting anyone does not claim while the registry ranks an eligible member above it (Data's
+        /// 3-machine M2, 2026-12-01: a member that had not yet met the coordinator claimed alone after one lease duration and planned the
+        /// hive by itself). B starts with A, but they only link after B's first lease duration has passed. B waits its registry rank
+        /// (k x ClaimStagger, long here), meets A, hears A's lease and never claims. Before, B ranked itself first among the zero members
+        /// it could see and claimed at once.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Lease_StartedBeforeMeeting_WaitsForHigherRankedRegistryMember()
+        {
+            using var h = await NewTestHiveAsync(("A", SwarmRole.Coordinator, 20), ("B", SwarmRole.Coordinator, 10));
+            foreach (var n in h.Nodes)
+            {
+                n.Coordinator.Dispose();
+                n.Coordinator = new SwarmCoordinator(Crypto, n.Key, n.Verifier, TestLease) { ClaimStagger = TestLease * 4 };
+                var node = n;
+                n.Coordinator.OnChanged += ch => { lock (node.Changes) node.Changes.Add(ch); };
+            }
+            foreach (var n in h.Nodes) n.Coordinator.Start();
+            await Task.Delay(TestLease * 1.25);   // past B's first lease duration, with no sessions at all
+            Expect(!h["B"].Changes.Any(c => c.IsLocal), "B claimed before it had met anyone, though the registry ranks A above it");
+            await LinkAsync(h["A"], h["B"]);
+            await AgreeAsync(h.Nodes, h["A"], null, Ms(TestLease) * 4, "A coordinates once they meet");
+            Expect(!h["B"].Changes.Any(c => c.IsLocal), "B claimed the lease while the registry ranked A above it");
+        }
+
+        /// <summary>
         /// The measured default (PLAN-Swarm item 3): the constructor without a duration uses 6 s, and a two-member hive on it elects
         /// the top-ranked member, then fails over to the other within about 1.5 x L of the coordinator's death (plus slack).
         /// </summary>
