@@ -10,8 +10,9 @@ Wire-compatible with 0.3.9. An older peer shows the new close reason as its numb
   - Now a faulted loop closes the session with the new `SwarmCloseReason.LoopFailed`, and `CloseDetail` names the loop and the
     exception.
   - This adds diagnostics, not a fix of a known failure: Data's intermittent hive-failover-unit, where a session stayed open
-    30 s after its peer's connection closed under load, is still being caught. If a dead heartbeat loop is its cause, it now
-    shows as LoopFailed.
+    30 s after its peer's connection closed under load, was being caught when this shipped. RESOLVED after release (Data,
+    2026-12-02): not Swarm. B's session had closed at once (the ABORT arrived), and the hang was the test's own cancelled call
+    failing over to a test peer that never ends a cancelled request. Fixed in that test.
 - Test `Session_HeartbeatLoopFails_ClosesLoopFailed` (both lanes). It is red without the close: the session stays open.
 
 ## 0.3.9 (2026-12-02)
