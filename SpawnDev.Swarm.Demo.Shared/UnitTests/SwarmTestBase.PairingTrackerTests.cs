@@ -37,6 +37,31 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// An invite past its expiry (plus InviteClockSkew) fails at once with TokenExpired, not after the 2-minute search for an owner
+        /// that stopped listening (Lore, 2026-12-07). One inside the skew still searches, and is cut off at the expiry with TokenExpired.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Pairing_ViaTracker_ExpiredInvite_FailsAtOnce()
+        {
+            var o = await NewOwnerAsync();
+            var phone = await SwarmKey.GenerateAsync(Crypto);
+            var expired = o.Host.CreateInvite(TimeSpan.FromSeconds(1), TrackerUrl) with { ExpiresAtUnixMs = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeMilliseconds() };
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var (r, v) = await PairingGuest.JoinViaTrackerAsync(Crypto, expired, phone, "phone", configureSocket: TrackerSocketOptions);
+            Expect(r.Outcome == PairingOutcome.TokenExpired && v == null && sw.Elapsed < TimeSpan.FromSeconds(5),
+                $"an invite expired 5 min ago: {r.Outcome} ({r.Detail}) after {sw.Elapsed.TotalSeconds:0.0} s; expected TokenExpired at once");
+            Expect(r.Detail.Contains("ask the owner for a new one"), $"the result does not tell the person what to do: {r.Detail}");
+
+            // Just expired, inside the clock-skew allowance: it searches (nobody listens) and stops at the allowance, not at the
+            // 2-minute default timeout.
+            var justExpired = expired with { ExpiresAtUnixMs = DateTimeOffset.UtcNow.AddSeconds(-25).ToUnixTimeMilliseconds() };
+            sw.Restart();
+            (r, v) = await PairingGuest.JoinViaTrackerAsync(Crypto, justExpired, phone, "phone", configureSocket: TrackerSocketOptions);
+            Expect(r.Outcome == PairingOutcome.TokenExpired && sw.Elapsed < TimeSpan.FromSeconds(20),
+                $"an invite 25 s past expiry: {r.Outcome} ({r.Detail}) after {sw.Elapsed.TotalSeconds:0.0} s; expected TokenExpired within the 30 s skew");
+        }
+
+        /// <summary>
         /// The invite format: without a tracker URL it encodes exactly as before 0.2.9 (so older devices still read it); with one
         /// it round-trips; an unknown extension tag is skipped; a guest given an invite without a URL is refused with
         /// ArgumentException; and the pairing room depends on the token.

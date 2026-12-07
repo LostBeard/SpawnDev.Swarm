@@ -319,11 +319,17 @@ namespace SpawnDev.Swarm.Pairing
     /// <summary>The new device's side of pairing.</summary>
     public static class PairingGuest
     {
+        /// <summary>How far the new device's clock may run ahead of the owner's before an invite counts as expired here (30 s).</summary>
+        public static TimeSpan InviteClockSkew { get; } = TimeSpan.FromSeconds(30);
+
         /// <summary>
         /// Enrolls this device using a scanned <paramref name="invite"/> that carries a <see cref="PairingInvite.TrackerUrl"/>:
         /// finds the owner device there (<see cref="PairingHost.ListenAsync"/>), then runs <see cref="JoinAsync"/> on that
         /// connection. <paramref name="timeout"/> (default 2 minutes) covers finding the owner and pairing. With
         /// <paramref name="useTrackerTurn"/>, the connection also gets the tracker's TURN credentials (none: it goes ahead without).
+        /// The owner stops listening when the invite expires, so an invite already past <see cref="PairingInvite.ExpiresAtUnixMs"/>
+        /// (plus <see cref="InviteClockSkew"/> for the two devices' clocks) fails at once with <see cref="PairingOutcome.TokenExpired"/>,
+        /// and the search for the owner never runs past that point (Lore, 2026-12-07: an expired invite sat silent for the whole timeout).
         /// </summary>
         public static async Task<(PairingResult Result, RegistryVerifier? Verifier)> JoinViaTrackerAsync(IPortableCrypto crypto, PairingInvite invite, SwarmKey deviceKey, string label,
             Action<string>? showCode = null, RTCPeerConnectionConfig? config = null, Action<System.Net.WebSockets.ClientWebSocketOptions>? configureSocket = null,
@@ -331,9 +337,18 @@ namespace SpawnDev.Swarm.Pairing
         {
             if (invite.TrackerUrl is not string url) throw new ArgumentException("The invite has no tracker URL.", nameof(invite));
             var total = timeout ?? TimeSpan.FromMinutes(2);
+            var expires = DateTimeOffset.FromUnixTimeMilliseconds(invite.ExpiresAtUnixMs);
+            var untilExpiry = expires + InviteClockSkew - DateTimeOffset.UtcNow;
+            if (untilExpiry <= TimeSpan.Zero)
+                return (new(PairingOutcome.TokenExpired, $"the invite expired at {expires.UtcDateTime:HH:mm:ss} UTC: ask the owner for a new one", null, null), null);
+            var limitedByExpiry = untilExpiry < total;
+            if (limitedByExpiry) total = untilExpiry;
             var started = System.Diagnostics.Stopwatch.StartNew();
             await using var meeting = await PairingRendezvous.MeetAsync(crypto, url, invite.Token, makeOffer: true, total, config, configureSocket, cancellationToken, useTrackerTurn);
-            if (meeting.Channel == null) return (new(PairingOutcome.Timeout, $"the owner device was not found on the tracker ({meeting.Diagnostics})", null, null), null);
+            if (meeting.Channel == null)
+                return (limitedByExpiry
+                    ? new(PairingOutcome.TokenExpired, $"the invite expired at {expires.UtcDateTime:HH:mm:ss} UTC before the owner device was found: ask the owner for a new one ({meeting.Diagnostics})", null, null)
+                    : new(PairingOutcome.Timeout, $"the owner device was not found on the tracker ({meeting.Diagnostics})", null, null), null);
             var left = total - started.Elapsed;
             if (left <= TimeSpan.Zero) left = TimeSpan.FromSeconds(1);
             return await JoinAsync(crypto, invite, deviceKey, label, meeting.Channel, showCode, left, cancellationToken);

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Fix: `PairingGuest.JoinViaTrackerAsync` with an EXPIRED invite searched the tracker for the owner for its whole timeout (2 min
+  by default), though the owner stops listening when the invite expires. The joiner saw nothing happen (Lore, SpawnGen's live
+  two-device check, 2026-12-07). It now returns `TokenExpired` at once ("the invite expired at HH:mm:ss UTC: ask the owner for a
+  new one") and never searches past the expiry. `PairingGuest.InviteClockSkew` (30 s) allows for the two devices' clocks.
+  Test `Pairing_ViaTracker_ExpiredInvite_FailsAtOnce`, red-checked (without the fix it runs into the 90 s test timeout).
+- PlaywrightMultiTest: `PMT_SKIP_BROWSER=1` runs the desktop lane alone; the static server and its test tracker still start.
+
 ## 0.3.10 (2026-12-02)
 
 Wire-compatible with 0.3.9. An older peer shows the new close reason as its number.
