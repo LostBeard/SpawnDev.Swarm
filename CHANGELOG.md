@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.11 (2026-12-08)
+
+Wire-compatible with 0.3.10.
 
 - Fix: `PairingGuest.JoinViaTrackerAsync` with an EXPIRED invite searched the tracker for the owner for its whole timeout (2 min
   by default), though the owner stops listening when the invite expires. The joiner saw nothing happen (Lore, SpawnGen's live
