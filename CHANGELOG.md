@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.12 (2026-12-13)
+
+Wire-compatible with 0.3.11.
+
+- Security: SpawnDev.RTC 2.5.12 -> 2.5.16. RTC up to 2.5.15 referenced `Microsoft.AspNetCore.Components.Web` 10.0.2, whose
+  `Microsoft.Extensions.Validation` 10.0.2 is affected by CVE-2026-136568 / GHSA-rqwp-67g9-2w53 (ASP.NET Core denial of service,
+  `>= 10.0.0 < 10.0.16`); every consumer's restore warned NU1903. RTC 2.5.16 is on Components.Web 10.0.16.
+- The same move brings RTC 2.5.13-2.5.15's signaling-client fixes (BEP 21 per-announce seeder state; an announce whose offers took
+  time sends the newest stats; an announce for a room left meanwhile is dropped instead of rejoining it). SpawnGen referenced
+  RTC 2.5.15 directly for these and no longer needs to.
+- PlaywrightMultiTest: SpawnDev.RTC.Server fallback package 2.5.12 -> 2.5.16. Demo: `Microsoft.AspNetCore.Components.WebAssembly`
+  (+ DevServer) 10.0.2 -> 10.0.16, SpawnDev.SpawnJS 3.0.12 -> 3.0.14.
+
 ## 0.3.11 (2026-12-08)
 
 Wire-compatible with 0.3.10.
