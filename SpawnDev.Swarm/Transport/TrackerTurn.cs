@@ -16,14 +16,12 @@ namespace SpawnDev.Swarm.Transport
         /// them fresh. A tracker that does not offer them, or refuses, is reported through <paramref name="warn"/> and connections go
         /// ahead without TURN. The caller then announces with its offers, so even the first connections get TURN.
         /// </summary>
+        /// <remarks>Since 0.3.13 this is SpawnDev.RTC's <see cref="TrackerSignalingClient.PrepareTurnAsync"/> (RTC 2.5.17), which also
+        /// reports the tracker's reason through <see cref="TrackerSignalingClient.OnWarning"/>.</remarks>
         public static async Task PrepareAsync(TrackerSignalingClient client, RoomKey room, Action<string>? warn, CancellationToken ct)
         {
-            await client.AnnounceAsync(room, new AnnounceOptions { Event = "started", NumWant = 0 }, ct).ConfigureAwait(false);
-            try { await client.RequestTurnCredentialsAsync(keepFresh: true, ct: ct).ConfigureAwait(false); }
-            catch (Exception ex) when (ex is InvalidOperationException or TimeoutException)
-            {
-                warn?.Invoke($"No TURN from the tracker; connecting without it: {ex.Message}");
-            }
+            if (await client.PrepareTurnAsync(room, ct: ct).ConfigureAwait(false) == null)
+                warn?.Invoke("No TURN from the tracker; connecting without it.");
         }
 
         /// <summary>
@@ -31,13 +29,7 @@ namespace SpawnDev.Swarm.Transport
         /// app's config unchanged when there are none. A copy: the app's object is never modified.
         /// </summary>
         public static RTCPeerConnectionConfig? Merge(RTCPeerConnectionConfig? app, TrackerTurnCredentials? credentials)
-        {
-            if (credentials is not { Urls.Count: > 0 }) return app;
-            // Clone, not reflection: reflecting on object.MemberwiseClone comes back null in a trimmed browser build.
-            var config = app?.Clone() ?? new RTCPeerConnectionConfig();
-            var turn = new RTCIceServerConfig { Urls = credentials.Urls.ToArray(), Username = credentials.Username, Credential = credentials.Credential };
-            config.IceServers = (app?.IceServers ?? Array.Empty<RTCIceServerConfig>()).Append(turn).ToArray();
-            return config;
-        }
+            // SpawnDev.RTC 2.5.17's RTCPeerConnectionConfig.WithTurn: a copy with the TURN server appended, the original unchanged.
+            => credentials is not { Urls.Count: > 0 } ? app : (app ?? new RTCPeerConnectionConfig()).WithTurn(credentials);
     }
 }

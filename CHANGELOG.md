@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.13 (2026-12-14)
+
+Wire-compatible with 0.3.12.
+
+- SpawnDev.RTC 2.5.16 -> 2.5.17, which adds `IRTCPeerConnection.GetSelectedRouteAsync()`: whether a member connection runs direct or
+  through the tracker's TURN relay. Measured off-network with BrowserStack the same day: our LAN to BrowserStack machines direct
+  (STUN), BrowserStack to BrowserStack relayed through the hub's TURN.
+- `TrackerTurn.PrepareAsync` / `Merge` now call RTC's `TrackerSignalingClient.PrepareTurnAsync` and
+  `RTCPeerConnectionConfig.WithTurn`, the same logic moved into RTC so any RTC app gets it. Same behaviour; the tracker's reason for
+  not issuing TURN now also arrives through `TrackerSignalingClient.OnWarning`.
+
 ## 0.3.12 (2026-12-13)
 
 Wire-compatible with 0.3.11.
