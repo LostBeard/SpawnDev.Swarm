@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.14 (2026-12-14)
+
+Wire-compatible with 0.3.13.
+
+- SpawnDev.RTC 2.5.17 -> 2.5.18 (SpawnDev.SIPSorcery 10.0.21). A desktop data channel's `OnBufferedAmountLow` was emulated by
+  polling `bufferedAmount` every 20 ms; a sender that waits on it sat up to a poll interval with an empty SCTP queue. It is now
+  raised natively from the SCTP send loop: SpawnDev.WebTorrent's desktop seeder to Chrome went from 2.8 to 17.5-23.1 MB/s with
+  the same 64 KB threshold. Swarm waits on it in `SwarmSession` and `SwarmControlChannel`, so a desktop member's backpressured
+  sends now resume as soon as the buffer drains (not measured separately for Swarm).
+
 ## 0.3.13 (2026-12-14)
 
 Wire-compatible with 0.3.12.
