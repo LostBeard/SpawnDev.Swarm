@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.15 (2026-12-16)
+
+Wire-compatible with 0.3.14.
+
+- New: `SwarmSession.GetSelectedRouteAsync()`: how a session's data travels, direct or through a TURN relay, with both candidate
+  types and the addresses when known (for SpawnGen's cross-network hive drive). Test `Session_SelectedRoute_IsReadable`.
+- SpawnDev.RTC 2.5.18 -> 2.5.19: a dropped tracker socket reconnects after 1-5 s (was 20 s to 5.5 min), during which no new member could
+  find this one. A self-hosted `SpawnDev.RTC.Server` tracker no longer drops live members between announces when its announce
+  interval is over 60 s; hub.spawndev.com did that until 2026-12-16 06:30 UTC.
+- PlaywrightMultiTest: a browser lane that does not start now fails the run.
+
 ## 0.3.14 (2026-12-14)
 
 Wire-compatible with 0.3.13.

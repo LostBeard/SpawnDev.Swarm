@@ -4,7 +4,7 @@ Membership, identity, authority and transport for a swarm of trusted devices on 
 
 [![NuGet](https://img.shields.io/nuget/v/SpawnDev.Swarm.svg)](https://www.nuget.org/packages/SpawnDev.Swarm)
 
-**Status:** released and in use (0.3.14 on nuget.org, 2026-12-14). It is the layer under [SpawnDev.Hive](https://github.com/LostBeard/SpawnDev.Hive), and through it SpawnDev.AI's hive and SpawnGen. Every release passes the full PlaywrightMultiTest gate in both lanes (desktop and browser, 276 tests as of 0.3.14). Design, security decisions and open items: [Plans/PLAN-Swarm.md](Plans/PLAN-Swarm.md). Release history: [CHANGELOG.md](CHANGELOG.md).
+**Status:** released and in use (0.3.15 on nuget.org, 2026-12-16). It is the layer under [SpawnDev.Hive](https://github.com/LostBeard/SpawnDev.Hive), and through it SpawnDev.AI's hive and SpawnGen. Every release passes the full PlaywrightMultiTest gate in both lanes (desktop and browser, 278 tests as of 0.3.15). Design, security decisions and open items: [Plans/PLAN-Swarm.md](Plans/PLAN-Swarm.md). Release history: [CHANGELOG.md](CHANGELOG.md).
 
 ## What it does
 

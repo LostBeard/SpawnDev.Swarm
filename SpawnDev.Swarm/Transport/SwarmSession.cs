@@ -225,6 +225,12 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>Detail for the close, when there is any (for <see cref="SwarmCloseReason.HandlerFailed"/>, the exception).</summary>
         public string? CloseDetail { get; private set; }
 
+        /// <summary>
+        /// How this session's data travels: the ICE candidate pair in use, direct or through a TURN relay. Null when the connection
+        /// has no selected pair (not connected yet, or closed).
+        /// </summary>
+        public Task<RTCSelectedRoute?> GetSelectedRouteAsync() => _pc.GetSelectedRouteAsync();
+
         private readonly IRTCPeerConnection _pc;
         private readonly Handshake.RtcSwarmControlChannel _controlWrapper;
 

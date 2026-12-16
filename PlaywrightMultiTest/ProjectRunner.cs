@@ -371,6 +371,9 @@ namespace PlaywrightMultiTest
                     catch (Exception ex)
                     {
                         LogStatus($"Error initializing {project.Name}: {ex.Message}");
+                        // The whole browser lane is missing: that must FAIL the run, not just log (it reported Passed with no browser test in it,
+                        // found in SpawnDev.WebTorrent 2026-12-15).
+                        buildTest.SetError($"{project.Name} published, but its browser lane did not start, so NO browser test ran: {ex.Message}");
                         // A lane that cannot start must FAIL the run, never vanish from it. MEASURED in SpawnDev.RTC's copy of
                         // this runner on GATEGAMER 2026-11-29: the page did not load (ERR_CERT_AUTHORITY_INVALID), this catch
                         // only logged, and the run reported green numbers with every browser test missing.

@@ -108,6 +108,20 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             }
         }
 
+        /// <summary>An open session tells how its data travels. Both ends are on this machine here, so the route is direct.</summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_SelectedRoute_IsReadable()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.A.Start(); p.B.Start();
+            foreach (var (who, session) in new[] { ("A", p.A), ("B", p.B) })
+            {
+                var route = await session.GetSelectedRouteAsync() ?? throw new Exception($"{who}: an open session has no selected route");
+                if (route.IsRelayed) throw new Exception($"{who}: a same-machine session reads as relayed: {route}");
+                if (string.IsNullOrEmpty(route.LocalType) || string.IsNullOrEmpty(route.RemoteType)) throw new Exception($"{who}: candidate types missing: {route}");
+            }
+        }
+
         /// <summary>
         /// Test 19. Both channels busy at once (a stream of control messages and a stream of large fragmented bulk messages, sent
         /// concurrently, with a bulk handler that yields): every message arrives once, in order per channel, and the session
