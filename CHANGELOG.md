@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.16 (2026-12-17)
+
+Wire-compatible with 0.3.15.
+
+- SpawnDev.RTC 2.5.19 -> 2.5.20 (SpawnDev.SIPSorcery 10.0.22): when one packet from a browser was lost, a desktop member threw away
+  nearly everything that followed it and the session could stall for seconds to minutes, most of all with many small messages.
+
 ## 0.3.15 (2026-12-16)
 
 Wire-compatible with 0.3.14.
