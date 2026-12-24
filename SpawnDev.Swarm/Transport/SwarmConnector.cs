@@ -62,7 +62,7 @@ namespace SpawnDev.Swarm.Transport
         // Test hook: the handshake version this connector announces (to play a 0.3.0 member).
         internal ushort? HandshakeAnnouncedVersion { get; init; }
 
-        /// <summary>Raised when a peer the tracker introduced fails the handshake. Its connection has been closed.</summary>
+        /// <summary>Raised when a peer the tracker introduced fails the handshake. Its connection closes as soon as it has the reason (seconds at most).</summary>
         public event Action<SwarmHandshakeResult>? OnHandshakeFailed;
 
         /// <summary>The handshake timeout for each peer.</summary>
@@ -235,7 +235,8 @@ namespace SpawnDev.Swarm.Transport
                 if (ctl.DataChannel.ReadyState == "open") open.TrySetResult();
                 if (await Task.WhenAny(open.Task, Task.Delay(HandshakeTimeout)) != open.Task)
                 {
-                    Fail(state, new SwarmHandshakeResult(HandshakeFailure.Timeout, "swarm-ctl never opened", null, null));
+                    try { state.Pc.Close(); } catch { }
+                    OnHandshakeFailed?.Invoke(new SwarmHandshakeResult(HandshakeFailure.Timeout, "swarm-ctl never opened", null, null));
                     return;
                 }
             }
@@ -243,7 +244,7 @@ namespace SpawnDev.Swarm.Transport
                 ? new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout, AnnouncedVersion = v }
                 : new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout };
             var result = await handshake.RunAsync(ctl);
-            if (!result.Succeeded) { Fail(state, result); return; }
+            if (!result.Succeeded) { OnHandshakeFailed?.Invoke(result); return; } // the handshake closes the connection, once the peer has its Reject
             var session = new SwarmSession(result.PeerDevicePublicKey!, _verifier, ctl, state.Bulk!)
             {
                 HeartbeatInterval = HeartbeatInterval,
@@ -260,12 +261,6 @@ namespace SpawnDev.Swarm.Transport
             // still-connected peer connection would otherwise block that peer from reconnecting until ICE gives up (~17.5 s).
             _ = session.Closed.ContinueWith(_ => { try { state.Pc.Close(); } catch { } }, TaskScheduler.Default);
             if (OnSession != null) await OnSession(session);
-        }
-
-        private void Fail(PeerState state, SwarmHandshakeResult result)
-        {
-            try { state.Pc.Close(); } catch { }
-            OnHandshakeFailed?.Invoke(result);
         }
 
         private int _disposed;

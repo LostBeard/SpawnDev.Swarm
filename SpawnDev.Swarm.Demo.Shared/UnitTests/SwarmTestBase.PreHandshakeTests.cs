@@ -34,8 +34,10 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
                 ("Proof before Hello", new SwarmFrame(SwarmFrameType.Proof, new byte[64]).ToBytes()),
                 ("garbage", Enumerable.Range(0, 1024).Select(i => (byte)(i * 37)).ToArray()),
             };
-            foreach (var (name, bytes) in kinds)
+            // Side by side: A never closes here, as a hostile peer would not, so B waits LastMessageWait for it each time.
+            await Task.WhenAll(kinds.Select(async kind =>
             {
+                var (name, bytes) = kind;
                 using var link = await ConnectAsync();
                 link.A.DataChannel.Send(bytes);
                 var vb = await PairedVerifierAsync(s, reg);
@@ -59,7 +61,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
 
                 // The connection is gone on both sides, not just B's channel.
                 await WaitForAsync(() => link.A.DataChannel.ReadyState == "closed", 10000, $"{name}: A's swarm-ctl to close (B closed the connection)");
-            }
+            }));
         }
     }
 }

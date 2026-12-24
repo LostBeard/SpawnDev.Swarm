@@ -133,7 +133,13 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var r5 = await SwarmRegistry.CreateSignedAsync(h.Root, h.HiveId, 5, Array.Empty<SwarmMember>(), new[] { Owner(h.Root) }, NoRevocations);
             await ExpectDecision(h.Device, r5.ToWire(), RegistryDecision.Accepted, "seq 5");
             var r5again = await SwarmRegistry.CreateSignedAsync(h.Root, h.HiveId, 5, new[] { Member(new byte[32]) }, new[] { Owner(h.Root) }, NoRevocations);
-            await ExpectDecision(h.Device, r5again.ToWire(), RegistryDecision.NotNewer, "equal seq");
+            await ExpectDecision(h.Device, r5.ToWire(), RegistryDecision.NotNewer, "the same registry again");
+            // Two different ones with one seq: one of them stands, whichever came first (more: Fork_SameNumber_EveryDeviceKeepsTheSame).
+            var other = new RegistryVerifier(Crypto, h.HiveId, h.Root.PublicKey);
+            await ExpectDecision(other, r5again.ToWire(), RegistryDecision.Accepted, "the other registry with seq 5");
+            var (one, two) = (await h.Device.AcceptAsync(r5again.ToWire()), await other.AcceptAsync(r5.ToWire()));
+            Expect(one != two && (one, two) is (RegistryDecision.Accepted, RegistryDecision.NotNewer) or (RegistryDecision.NotNewer, RegistryDecision.Accepted), $"equal seq: one must stand and the other not, got {one} and {two}");
+            Expect(h.Device.Current!.ToWire().AsSpan().SequenceEqual(other.Current!.ToWire()), "equal seq: two devices kept different registries");
             var r4 = await SwarmRegistry.CreateSignedAsync(h.Root, h.HiveId, 4, new[] { Member(new byte[32]) }, new[] { Owner(h.Root) }, NoRevocations);
             await ExpectDecision(h.Device, r4.ToWire(), RegistryDecision.NotNewer, "lower seq");
             var h2 = await NewHiveAsync();

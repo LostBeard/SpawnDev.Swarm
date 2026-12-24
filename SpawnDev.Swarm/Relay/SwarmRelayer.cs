@@ -211,30 +211,26 @@ namespace SpawnDev.Swarm.Relay
             await SendToAsync(Targets(except: from), fwd.ToWire());
         }
 
-        // Registry sync: kind 1 = Offer { Seq }, kind 2 = Push { RegistryWire }.
+        // Registry sync (the messages: RegistryExchange), for sessions no SwarmRegistrySync is attached to.
         private async Task OnRegistrySyncAsync(SwarmSession from, byte[] payload)
         {
-            byte kind; ulong seq = 0; byte[]? wire = null;
-            try
-            {
-                var r = new CanonicalReader(payload, maxLength: 4 * 1024 * 1024);
-                kind = r.U8();
-                if (kind == 1) seq = r.U64(); else if (kind == 2) wire = r.Bytes(); else throw new CanonicalFormatException($"Unknown registry sync kind {kind}.");
-                r.End();
-            }
-            catch (CanonicalFormatException) { throw new InvalidDataException("malformed registry sync"); }
-
+            var push = RegistryExchange.Read(payload);
             var mine = _verifier.Current;
-            if (kind == 1)
+            if (push.Kind == RegistryExchange.KindOffer)
             {
-                if (mine != null && mine.Seq > seq) await SendSyncAsync(from, new CanonicalWriter().U8(2).Bytes(mine.ToWire()).ToArray());
-                else if (mine == null || mine.Seq < seq) await OfferRegistryAsync(from); // theirs is newer: let them push it
+                // A neighbour before handshake 5 may have a relayer that knows only the plain push: anything else closes its session.
+                if (mine != null && mine.Seq > push.OfferedSeq)
+                    await SendSyncAsync(from, from.PeerVersion >= RegistryExchange.ProofVersion ? RegistryExchange.Push(_verifier, from.PeerVersion)
+                        : new CanonicalWriter().U8(RegistryExchange.KindPush).Bytes(mine.ToWire()).ToArray());
+                else if (mine == null || mine.Seq < push.OfferedSeq) await OfferRegistryAsync(from); // theirs is newer: let them push it
                 return;
             }
             // The neighbour answered: our offer to it is no longer in flight.
             lock (_sessions) _offerInFlight.Remove(from);
+            if (push.Links.Count > SwarmRegistrySync.MaxLinks) return;
             // A pushed registry is verified by the same rules as any other; a stale or invalid one is simply not adopted.
-            if (await _verifier.AcceptAsync(wire!) == RegistryDecision.Accepted) OnRegistryAdopted?.Invoke();
+            await RegistryExchange.ApplyPushAsync(_verifier, push);
+            if (!ReferenceEquals(_verifier.Current, mine)) OnRegistryAdopted?.Invoke();
         }
 
         // At most ONE offer in flight per neighbour, and at most one per RegistrySyncInterval (Data's review of e0c5443). An
@@ -256,7 +252,7 @@ namespace SpawnDev.Swarm.Relay
                 _offerInFlight.Add(to);
             }
             Interlocked.Increment(ref _registryOffersSent);
-            return SendSyncAsync(to, new CanonicalWriter().U8(1).U64(_verifier.Current?.Seq ?? 0).ToArray());
+            return SendSyncAsync(to, RegistryExchange.Offer(_verifier.Current?.Seq ?? 0));
         }
 
         private readonly HashSet<SwarmSession> _offerInFlight = new();

@@ -128,6 +128,12 @@ namespace SpawnDev.Swarm.Pairing
         public const byte FrameEnrolled = 19;
         /// <summary>Frame: the sender stops; the body is a reason.</summary>
         public const byte FrameReject = 20;
+        /// <summary>
+        /// Frame: a registry that proves the one in <see cref="FrameEnrolled"/>, sent before it, oldest first
+        /// (<see cref="RegistryVerifier.CurrentProof"/>). Only sent when a co-owner signed that one: the new device pins the root from the
+        /// invite, so a co-owner's registry says nothing to it without these. (A device before 0.3.17 fails on either.)
+        /// </summary>
+        public const byte FrameRegistryProof = 21;
     }
 
     /// <summary>
@@ -194,6 +200,8 @@ namespace SpawnDev.Swarm.Pairing
             _verifier = verifier;
         }
 
+        private const string CannotIntroduce = "This device cannot let a new one in now: its key may not sign the hive's current registry, or the hive's root has just changed and the new root has not signed a registry yet.";
+
         /// <summary>
         /// Issues a single-use invite valid for <paramref name="validFor"/>. Pass <paramref name="trackerUrl"/> so the new device
         /// can find this one (<see cref="ListenAsync"/>, <see cref="PairingGuest.JoinViaTrackerAsync"/>). The device it enrolls gets
@@ -202,9 +210,13 @@ namespace SpawnDev.Swarm.Pairing
         /// Coordinator was the lost device had nobody to hold the lease). Both are chosen HERE, by the owner; the invite does not
         /// carry them and the new device cannot ask for more.
         /// </summary>
+        /// <exception cref="InvalidOperationException">This owner cannot bring in a new device now
+        /// (<see cref="RegistryVerifier.CanIntroduceDevices"/>): its key may not sign the current registry, or the root has just changed and
+        /// the new root has not signed one yet.</exception>
         public PairingInvite CreateInvite(TimeSpan validFor, string? trackerUrl = null, SwarmRole role = SwarmRole.Worker, bool coOwner = false)
         {
             if (!Enum.IsDefined(role)) throw new ArgumentOutOfRangeException(nameof(role));
+            if (_verifier.Current != null && !_verifier.CanIntroduceDevices(_ownerKey.PublicKey)) throw new InvalidOperationException(CannotIntroduce);
             var token = RandomNumberGenerator.GetBytes(32);
             var expires = DateTimeOffset.UtcNow.Add(validFor).ToUnixTimeMilliseconds();
             lock (_tokens) _tokens[Convert.ToHexString(token)] = (expires, false, role, coOwner);
@@ -215,7 +227,9 @@ namespace SpawnDev.Swarm.Pairing
         /// Waits on the invite's tracker for the device that scanned <paramref name="invite"/> (until the invite expires), then
         /// runs <see cref="AcceptAsync"/> with it. Call it before showing the QR code. The devices meet in a room derived from the
         /// invite's secret token, so the tracker learns nothing about the hive; only the new device makes an offer, so both sides
-        /// pair on the same connection. The connection is closed when pairing ends. With <paramref name="useTrackerTurn"/>, the
+        /// pair on the same connection. The connection is closed when pairing ends, once the new device has read the outcome (a few
+        /// seconds at most): when it answers that it could not use its enrollment, the result is
+        /// <see cref="PairingOutcome.PeerRejected"/>. With <paramref name="useTrackerTurn"/>, the
         /// connection also gets the tracker's TURN credentials (see <see cref="Transport.SwarmConnector.UseTrackerTurn"/>); pairing
         /// goes ahead without them when the tracker has none.
         /// </summary>
@@ -227,12 +241,31 @@ namespace SpawnDev.Swarm.Pairing
             if (wait <= TimeSpan.Zero) return new(PairingOutcome.TokenExpired, "the invite has expired", null, null);
             await using var meeting = await PairingRendezvous.MeetAsync(_crypto, url, invite.Token, makeOffer: false, wait, config, configureSocket, cancellationToken, useTrackerTurn);
             if (meeting.Channel == null) return new(PairingOutcome.Timeout, $"no device joined before the invite expired ({meeting.Diagnostics})", null, null);
-            return await AcceptAsync(meeting.Channel, confirm, cancellationToken);
+            var result = await AcceptAsync(meeting.Channel, confirm, cancellationToken);
+            // Leaving this method closes the connection, and that discards what the new device has not received (see
+            // RtcSwarmControlChannel.Close). So it goes first. Not cancellable: the device is in the registry by now, and this ends by itself.
+            if (!result.Succeeded) { await meeting.Channel.Closed; return result; }
+            using var stop = new CancellationTokenSource();
+            var answer = meeting.Channel.ReceiveAsync(stop.Token).AsTask();
+            var heard = await meeting.Channel.WaitForPeerAsync(answer);
+            stop.Cancel();
+            byte[] last;
+            try { last = await answer; }
+            catch (Exception ex) when (ex is InvalidOperationException or OperationCanceledException)
+            {
+                // Closed without a word: the new device has read it (every version closes then).
+                return heard ? result : result with { Detail = "enrolled, but the new device did not confirm: it may not have received its enrollment" };
+            }
+            if (last.Length > 0 && last[0] == PairingTags.FrameReject)
+                return result with { Outcome = PairingOutcome.PeerRejected, Detail = $"the new device is in the registry, but could not use its enrollment: {HandshakeTranscript.ReadReject(last[1..])}" };
+            return result;
         }
 
         /// <summary>
         /// Runs one pairing attempt on <paramref name="channel"/>. <paramref name="confirm"/> shows the owner the 6-digit code
-        /// and returns true only when the owner confirms it matches the code on the new device.
+        /// and returns true only when the owner confirms it matches the code on the new device. When the device is enrolled the
+        /// channel stays open and is the caller's: closing it at once can discard the enrollment on its way to the new device, so let
+        /// that side close first. On any other outcome the channel is closed.
         /// </summary>
         public async Task<PairingResult> AcceptAsync(ISwarmControlChannel channel, Func<PairingPrompt, Task<bool>> confirm, CancellationToken cancellationToken = default)
         {
@@ -300,6 +333,8 @@ namespace SpawnDev.Swarm.Pairing
             if (!CryptographicOperations.FixedTimeEquals(recomputed, commit)) return new(PairingOutcome.CommitMismatch, "the reveal does not match the commitment", devicePub, null);
 
             var code = await PairingMath.ShortCodeAsync(_crypto, nonceNew, nonceOwner, fps.Remote, fps.Local, devicePub, _ownerKey.PublicKey);
+            // Known before the owner compares codes, not after.
+            if (_verifier.Current != null && !_verifier.CanIntroduceDevices(_ownerKey.PublicKey)) return new(PairingOutcome.RegistryRejected, CannotIntroduce, devicePub, code);
             if (!await confirm(new PairingPrompt(code, label, devicePub))) return new(PairingOutcome.Declined, "the owner did not confirm the code", devicePub, code);
 
             var current = _verifier.Current ?? throw new InvalidOperationException("The owner device has no verified registry.");
@@ -311,7 +346,12 @@ namespace SpawnDev.Swarm.Pairing
             var next = await SwarmRegistry.CreateSignedAsync(_ownerKey, current.HiveId, current.Seq + 1, members, owners, current.Revocations);
             var decision = await _verifier.AcceptAsync(next.ToWire());
             if (decision != RegistryDecision.Accepted) return new(PairingOutcome.RegistryRejected, $"own registry update rejected: {decision}", devicePub, code);
-            channel.Send(PairingMath.Frame(PairingTags.FrameEnrolled, next.ToWire()));
+            // What a device that only knows the root needs to check it, then the registry itself.
+            var path = _verifier.ProofPath;
+            if (!path[^1].HasRole(devicePub, SwarmRole.Worker))
+                return new(PairingOutcome.RegistryRejected, "another owner changed the hive at the same moment and its registry does not list the new device: pair again", devicePub, code);
+            foreach (var proof in path.Take(path.Count - 1)) channel.Send(PairingMath.Frame(PairingTags.FrameRegistryProof, proof.ToWire()));
+            channel.Send(PairingMath.Frame(PairingTags.FrameEnrolled, path[^1].ToWire()));
             return new(PairingOutcome.Enrolled, "enrolled", devicePub, code);
         }
     }
@@ -351,16 +391,36 @@ namespace SpawnDev.Swarm.Pairing
                     : new(PairingOutcome.Timeout, $"the owner device was not found on the tracker ({meeting.Diagnostics})", null, null), null);
             var left = total - started.Elapsed;
             if (left <= TimeSpan.Zero) left = TimeSpan.FromSeconds(1);
-            return await JoinAsync(crypto, invite, deviceKey, label, meeting.Channel, showCode, left, cancellationToken);
+            var joined = await JoinAsync(crypto, invite, deviceKey, label, meeting.Channel, showCode, left, cancellationToken);
+            if (!joined.Result.Succeeded) await meeting.Channel.Closed; // the owner has the reason first
+            return joined;
         }
 
         /// <summary>
         /// Enrolls this device using a scanned <paramref name="invite"/>. <paramref name="showCode"/> displays the 6-digit code
         /// for the user to compare with the owner device. On success the returned verifier is pinned to the invite's root and
-        /// holds the registry that lists this device.
+        /// holds the registry that lists this device: keep its <see cref="RegistryVerifier.ExportTrustState"/> for the next start (the
+        /// registry alone cannot be verified again when a co-owner signed it), and close the channel, which tells the owner's side
+        /// that the enrollment arrived. On any other outcome the owner is told why and the channel is closed.
         /// </summary>
         public static async Task<(PairingResult Result, RegistryVerifier? Verifier)> JoinAsync(IPortableCrypto crypto, PairingInvite invite, SwarmKey deviceKey, string label,
             ISwarmControlChannel channel, Action<string>? showCode = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+        {
+            var joined = await JoinCoreAsync(crypto, invite, deviceKey, label, channel, showCode, timeout, cancellationToken);
+            var outcome = joined.Result.Outcome;
+            if (outcome != PairingOutcome.Enrolled)
+            {
+                if (outcome is not (PairingOutcome.ChannelClosed or PairingOutcome.PeerRejected))
+                {
+                    try { channel.Send(PairingMath.Frame(PairingTags.FrameReject, HandshakeTranscript.RejectBody(outcome.ToString()))); } catch { }
+                }
+                channel.Close();
+            }
+            return joined;
+        }
+
+        private static async Task<(PairingResult Result, RegistryVerifier? Verifier)> JoinCoreAsync(IPortableCrypto crypto, PairingInvite invite, SwarmKey deviceKey, string label,
+            ISwarmControlChannel channel, Action<string>? showCode, TimeSpan? timeout, CancellationToken cancellationToken)
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(timeout ?? TimeSpan.FromMinutes(2));
@@ -385,11 +445,17 @@ namespace SpawnDev.Swarm.Pairing
                 showCode?.Invoke(code);
 
                 raw = await channel.ReceiveAsync(cts.Token);
+                var steps = new List<byte[]>();
+                while (raw.Length > 0 && raw[0] == PairingTags.FrameRegistryProof && steps.Count < RegistryVerifier.MaxProofLength)
+                {
+                    steps.Add(raw[1..]);
+                    raw = await channel.ReceiveAsync(cts.Token);
+                }
                 if (raw.Length > 0 && raw[0] == PairingTags.FrameReject) return (new(PairingOutcome.PeerRejected, HandshakeTranscript.ReadReject(raw[1..]), null, code), null);
                 if (raw.Length < 1 || raw[0] != PairingTags.FrameEnrolled) return (new(PairingOutcome.ProtocolError, "expected Enrolled", null, code), null);
                 // Verify against the root pinned FROM THE INVITE, never against anything the connection supplies.
                 var verifier = new RegistryVerifier(crypto, invite.HiveId, invite.RootOwnerPublicKey);
-                var decision = await verifier.AcceptAsync(raw[1..]);
+                var decision = await verifier.AcceptAsync(raw[1..], steps);
                 if (decision != RegistryDecision.Accepted) return (new(PairingOutcome.RegistryRejected, decision.ToString(), null, code), null);
                 if (!verifier.Current!.HasRole(deviceKey.PublicKey, SwarmRole.Worker)) return (new(PairingOutcome.RegistryRejected, "the registry does not list this device", null, code), null);
                 return (new(PairingOutcome.Enrolled, "enrolled", deviceKey.PublicKey, code), verifier);

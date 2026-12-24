@@ -7,7 +7,8 @@ namespace SpawnDev.Swarm.Transport
     /// <summary>
     /// Pushes registry changes over OPEN sessions (PLAN-Swarm 2d; Lore, Data). Before this a newer registry (a new device, a new
     /// co-owner, a revocation) reached a member only at its next handshake. Whenever this device ADOPTS something newer (a
-    /// registry, a root rotation) it pushes {rotation chain with era registries, current registry} to every attached session; a
+    /// registry, a root rotation) it pushes {rotation chain with era registries, current registry, and from handshake version 5 what
+    /// proves them: <see cref="RegistryVerifier.CurrentProof"/>} to every attached session; a
     /// member that adopts it pushes on in turn, so each change floods once and stops. A newly raised fork is forwarded once, so
     /// it surfaces hive-wide. Only sessions whose peer announced handshake version 4 or later are attached: an older peer would
     /// close the session on the unknown service type. <see cref="SwarmConnector"/> attaches every session it makes; attach
@@ -20,8 +21,6 @@ namespace SpawnDev.Swarm.Transport
 
         /// <summary>The most rotation links one push may carry (each costs a signature check).</summary>
         public const int MaxLinks = 64;
-
-        private const byte KindOffer = 1, KindPush = 2, KindPushWithChain = 3;
 
         private readonly RegistryVerifier _verifier;
         private readonly byte[] _self;
@@ -92,35 +91,34 @@ namespace SpawnDev.Swarm.Transport
                 // a registry without its own device and adopts it HERE first: without this push its sessions closed at once and
                 // no member learned it had left. Any device may forward a genuine registry (every receiver verifies it); the
                 // connector closes this device's sessions after its RevocationGrace, so the push has time to leave.
-                PushToAll(ChainAndRegistry(null));
+                PushToAll(null);
                 try { RemovedFromHive?.Invoke(); } catch { }
                 return;
             }
-            PushToAll(ChainAndRegistry(null));
+            PushToAll(null);
         }
 
-        private void OnRotated(RootRotation rotation) => PushToAll(ChainAndRegistry(null));
+        private void OnRotated(RootRotation rotation) => PushToAll(null);
 
         // A newly raised fork: forward the rival once (this event fires once per conflict), so members that only talk to this one
         // learn of it too. Each receiver judges the rival in its own context.
         private void OnConflict(RotationConflict conflict)
         {
-            var era = _verifier.RotationLinks.FirstOrDefault(l => l.Rotation.OldRoot.AsSpan().SequenceEqual(conflict.Rival.OldRoot)).Era;
-            PushToAll(ChainAndRegistry((conflict.Rival, era)));
+            var fork = _verifier.Links.FirstOrDefault(l => l.Rotation.OldRoot.AsSpan().SequenceEqual(conflict.Rival.OldRoot));
+            PushToAll(new RegistryVerifier.ChainLink(conflict.Rival, fork?.Era, fork?.EraProof ?? Array.Empty<SwarmRegistry>()));
         }
 
-        private byte[] ChainAndRegistry((RootRotation Rotation, SwarmRegistry? Era)? only)
+        // Everything this device trusts, or only one link of the chain with the current registry, to every session.
+        private void PushToAll(RegistryVerifier.ChainLink? only)
         {
-            var links = only is { } one ? new List<(RootRotation Rotation, SwarmRegistry? Era)> { one } : _verifier.RotationLinks.ToList();
-            return new CanonicalWriter().U8(KindPushWithChain)
-                .List(links, (w, l) => w.Bytes(l.Rotation.ToWire()).Bytes(l.Era?.ToWire() ?? Array.Empty<byte>()))
-                .Bytes(_verifier.Current?.ToWire() ?? Array.Empty<byte>())
-                .ToArray();
-        }
-
-        private void PushToAll(byte[] payload)
-        {
-            foreach (var s in Open()) _ = SendAsync(s, payload);
+            // One encoding for each form in use, not one for each session.
+            var forms = new Dictionary<bool, byte[]>();
+            foreach (var s in Open())
+            {
+                var withProof = s.PeerVersion >= RegistryExchange.ProofVersion;
+                if (!forms.TryGetValue(withProof, out var payload)) forms[withProof] = payload = RegistryExchange.Push(_verifier, s.PeerVersion, only);
+                _ = SendAsync(s, payload);
+            }
         }
 
         private static async Task SendAsync(SwarmSession to, byte[] payload)
@@ -131,35 +129,13 @@ namespace SpawnDev.Swarm.Transport
 
         private async Task OnSyncAsync(SwarmSession from, byte[] payload)
         {
-            byte kind;
-            ulong offeredSeq = 0;
-            byte[]? registryWire = null;
-            List<(byte[] Rotation, byte[] Era)>? links = null;
-            try
-            {
-                var r = new CanonicalReader(payload, maxLength: 4 * 1024 * 1024);
-                kind = r.U8();
-                switch (kind)
-                {
-                    case KindOffer: offeredSeq = r.U64(); break;
-                    case KindPush: registryWire = r.Bytes(); break;
-                    case KindPushWithChain:
-                        links = r.List(x => (Rotation: x.Bytes(), Era: x.Bytes()));
-                        registryWire = r.Bytes();
-                        break;
-                    default: throw new CanonicalFormatException($"Unknown registry sync kind {kind}.");
-                }
-                r.End();
-            }
-            catch (CanonicalFormatException) { throw new InvalidDataException("malformed registry sync"); }
-
-            if (kind == KindOffer)
+            var push = RegistryExchange.Read(payload);
+            if (push.Kind == RegistryExchange.KindOffer)
             {
                 // The relayer's offer: answer with what this device holds when it is newer, or offer back when theirs is.
                 var mine = _verifier.Current;
-                if (mine != null && mine.Seq > offeredSeq) await SendAsync(from, ChainAndRegistry(null));
-                else if (mine == null || mine.Seq < offeredSeq)
-                    await SendAsync(from, new CanonicalWriter().U8(KindOffer).U64(mine?.Seq ?? 0).ToArray());
+                if (mine != null && mine.Seq > push.OfferedSeq) await SendAsync(from, RegistryExchange.Push(_verifier, from.PeerVersion));
+                else if (mine == null || mine.Seq < push.OfferedSeq) await SendAsync(from, RegistryExchange.Offer(mine?.Seq ?? 0));
                 return;
             }
 
@@ -167,54 +143,41 @@ namespace SpawnDev.Swarm.Transport
             // unauthorised signer, NeedRegistry...), and an exhausted budget drops pushes before any verification. Otherwise a push
             // that claims a newer seq passes the cheap check and costs full signature work for free, again and again (Data).
             if (Exhausted(from)) { Interlocked.Increment(ref _dropped); return; }
-            if (links != null && links.Count > MaxLinks) { Interlocked.Increment(ref _dropped); Charge(from); return; }
-            if (!MayAdopt(links, registryWire)) { Charge(from); return; }
+            if (push.Links.Count > MaxLinks) { Interlocked.Increment(ref _dropped); Charge(from); return; }
+            if (!MayAdopt(push)) { Charge(from); return; }
 
             var before = Snapshot();
-            var badSignature = false;
-            if (links != null)
-            {
-                // A device pinned after a takeover takes the part of the chain that leads to its pin as history (Lore).
-                var history = await _verifier.AcceptHistoryAsync(links);
-                foreach (var (rotationWire, eraWire) in links.Skip(history))
-                {
-                    if (eraWire.Length > 0)
-                    {
-                        SwarmRegistry era;
-                        try { era = SwarmRegistry.FromWire(eraWire); } catch (CanonicalFormatException) { throw new InvalidDataException("malformed registry sync"); }
-                        if (_verifier.Current == null || _verifier.Current.Seq < era.Seq)
-                            badSignature |= await _verifier.AcceptAsync(eraWire) == RegistryDecision.BadSignature;
-                    }
-                    badSignature |= await _verifier.AcceptRootRotationAsync(rotationWire, eraWire) == RegistryDecision.BadSignature;
-                }
-            }
-            if (registryWire is { Length: > 0 }) badSignature |= await _verifier.AcceptAsync(registryWire) == RegistryDecision.BadSignature;
+            var badSignature = await RegistryExchange.ApplyPushAsync(_verifier, push);
             // A signature that does not verify is not staleness: the peer is misbehaving, so the session ends now (Data). (An
             // unauthorised signer is only budgeted: a peer on another takeover branch can legitimately send one.)
             if (badSignature) { from.Close(); return; }
-            if (Snapshot() == before) Charge(from);
+            var after = Snapshot();
+            if (ReferenceEquals(after.Current, before.Current) && after.Chain == before.Chain && after.Conflicted == before.Conflicted) Charge(from);
             // Adoption raises Accepted / RootRotated (and a new fork RotationConflicted), which pushes on: the flood is driven by
             // adoption only, so a push that changes nothing goes no further.
         }
 
-        private (ulong Seq, int Chain, bool Conflicted) Snapshot() => (_verifier.Current?.Seq ?? 0, _verifier.RotationChain.Count, _verifier.IsConflicted);
+        private (SwarmRegistry? Current, int Chain, bool Conflicted) Snapshot() => (_verifier.Current, _verifier.RotationChain.Count, _verifier.IsConflicted);
 
-        // Cheap, before any signature check: could this push change anything here? A newer registry, or a rotation link this device
-        // does not hold. Pushes that cannot are budgeted per peer.
-        private bool MayAdopt(List<(byte[] Rotation, byte[] Era)>? links, byte[]? registryWire)
+        // Cheap, before any signature check: could this push change anything here? A newer registry, another one with the same number (two
+        // owners signed at once), or a rotation link this device does not hold. Pushes that cannot are budgeted per peer.
+        private bool MayAdopt(RegistryExchange.SyncMessage push)
         {
-            if (registryWire is { Length: > 0 })
-            {
-                try { if (SwarmRegistry.FromWire(registryWire).Seq > (_verifier.Current?.Seq ?? 0)) return true; }
-                catch (CanonicalFormatException) { return false; }
-            }
-            if (links == null) return false;
-            var mine = _verifier.RotationChain;
-            foreach (var (rotationWire, _) in links)
+            if (push.Registry.Length > 0)
             {
                 try
                 {
-                    var rotation = RootRotation.FromWire(rotationWire);
+                    var theirs = SwarmRegistry.FromWire(push.Registry);
+                    if (_verifier.Current is not { } mineNow || theirs.Seq > mineNow.Seq || theirs.Seq == mineNow.Seq && !RegistryRef.Of(theirs).Is(RegistryRef.Of(mineNow))) return true;
+                }
+                catch (CanonicalFormatException) { return false; }
+            }
+            var mine = _verifier.RotationChain;
+            foreach (var link in push.Links)
+            {
+                try
+                {
+                    var rotation = RootRotation.FromWire(link.Rotation);
                     if (!mine.Any(m => m.SameAs(rotation))) return true;
                 }
                 catch (CanonicalFormatException) { }

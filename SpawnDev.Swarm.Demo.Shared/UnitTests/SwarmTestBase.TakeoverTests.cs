@@ -496,7 +496,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             await ExpectDecision(later, fromOld.ToWire(), RegistryDecision.SignerRevoked, "the old root after a restart");
 
             var blob = later.ExportTrustState();
-            blob[0] = 2;
+            blob[0] = 99;
             Exception? refused = null;
             try { await RegistryVerifier.RestoreAsync(Crypto, t.HiveId, blob); } catch (CanonicalFormatException ex) { refused = ex; }
             Expect(refused != null, "a trust state with an unknown format byte was accepted");

@@ -20,8 +20,8 @@ namespace SpawnDev.Swarm.Handshake
         Task<RTCDtlsFingerprints?> GetVerifiedFingerprintsAsync();
 
         /// <summary>
-        /// Closes the channel AND its connection, after what was just sent (such as a Reject) has left. Called when a handshake or
-        /// pairing fails: an unauthenticated peer keeps no connection.
+        /// Closes the channel AND its connection, once the peer has what was just sent (such as a Reject). Called when a handshake or
+        /// pairing fails: an unauthenticated peer keeps no connection. Nothing more is received from this call on. Returns at once.
         /// </summary>
         void Close();
     }
@@ -42,6 +42,21 @@ namespace SpawnDev.Swarm.Handshake
         private readonly Channel<byte[]> _inbox = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(MaxQueuedMessages) { FullMode = BoundedChannelFullMode.Wait });
         private readonly object _gate = new();
         private Action<byte[]>? _forward;
+        private readonly TaskCompletionSource _peerClosed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _closing;
+        private volatile bool _spokeLast; // the last message on the channel is ours: the peer may not have it yet
+
+        /// <summary>
+        /// How long the connection is kept for the peer to take the last message and close, once that message has left this device:
+        /// SCTP sends a lost packet again after 1, 2 and 4 s.
+        /// </summary>
+        internal static readonly TimeSpan LastMessageWait = TimeSpan.FromSeconds(5);
+        // However slowly a full send buffer empties, the connection does not outlive this.
+        private static readonly TimeSpan CloseLimit = TimeSpan.FromSeconds(60);
+
+        /// <summary>Completes when a <see cref="Close"/> of this side has closed the connection.</summary>
+        internal Task Closed => _closed.Task;
 
         /// <summary>The peer connection this channel belongs to.</summary>
         public IRTCPeerConnection PeerConnection => _pc;
@@ -65,6 +80,7 @@ namespace SpawnDev.Swarm.Handshake
         {
             lock (_gate)
             {
+                _spokeLast = false;
                 if (_forward != null) { _forward(message); return; }
                 // A peer that overruns the bounded inbox is closed, not buffered without limit (PLAN-Swarm: flow control).
                 if (!_inbox.Writer.TryWrite(message)) Close();
@@ -86,12 +102,17 @@ namespace SpawnDev.Swarm.Handshake
             }
         }
 
-        private void OnClosed() => _inbox.Writer.TryComplete(new InvalidOperationException("The control channel closed."));
+        private void OnClosed()
+        {
+            _peerClosed.TrySetResult();
+            _inbox.Writer.TryComplete(new InvalidOperationException("The control channel closed."));
+        }
 
         /// <summary>Sends one message. A channel that is no longer open throws <see cref="InvalidOperationException"/> on every platform.</summary>
         public void Send(byte[] message)
         {
             if (_dc.ReadyState != "open") throw new InvalidOperationException($"The data channel is {_dc.ReadyState}.");
+            _spokeLast = true; // before the send: the answer may arrive at once
             // The browser throws InvalidStateError (a JSException) if the channel closes between the check and the send.
             try { _dc.Send(message); }
             catch (Exception ex) when (ex is not InvalidOperationException) { throw new InvalidOperationException($"Send failed: {ex.Message}", ex); }
@@ -106,6 +127,7 @@ namespace SpawnDev.Swarm.Handshake
         /// <inheritdoc/>
         public void Close()
         {
+            if (Interlocked.Exchange(ref _closing, 1) != 0) return;
             _inbox.Writer.TryComplete(new InvalidOperationException("The control channel was closed."));
             // Close the whole CONNECTION, not just this channel (PLAN-Swarm: anything before authentication that is not a
             // handshake frame "closes the connection"). A data-channel close is local only on desktop (no SCTP stream reset), so
@@ -113,18 +135,38 @@ namespace SpawnDev.Swarm.Handshake
             _ = CloseConnectionAfterDrainAsync();
         }
 
-        // SpawnDev.RTC's close sends SCTP ABORT first, which discards queued data: wait (bounded) for what was just sent, such as
-        // a Reject naming the reason, to leave before closing.
+        // Closing a connection discards whatever the peer does not have yet, in the browser and on desktop (SCTP ABORT). An empty send
+        // buffer is not enough to go by: a message handed to the network can be lost or still under way, and the ABORT right behind
+        // it then arrives first (Worf, 2026-12-24: on a busy device a new hive member never got the message that let it in). Only the
+        // peer knows that it has read our last word, and it closes when it has. So when the last word was ours, the peer closes first.
         private async Task CloseConnectionAfterDrainAsync()
         {
-            var deadline = Environment.TickCount64 + 1000;
-            try
-            {
-                while (_dc.ReadyState == "open" && _dc.BufferedAmount > 0 && Environment.TickCount64 < deadline) await Task.Delay(10);
-            }
-            catch { }
+            try { if (_spokeLast) await WaitForPeerAsync(_peerClosed.Task); } catch { }
             try { _dc.Close(); } catch { }
             try { _pc.Close(); } catch { }
+            _closed.TrySetResult();
+        }
+
+        /// <summary>
+        /// Waits until the peer closes the connection or <paramref name="answered"/> completes: true. False when neither happens within
+        /// <see cref="LastMessageWait"/> after the last byte left the send buffer.
+        /// </summary>
+        internal async Task<bool> WaitForPeerAsync(Task answered)
+        {
+            var start = Environment.TickCount64;
+            var progress = start;
+            var buffered = long.MaxValue;
+            while (_dc.ReadyState == "open")
+            {
+                if (await Task.WhenAny(_peerClosed.Task, answered, Task.Delay(50)) is var done && (done == _peerClosed.Task || done == answered)) return true;
+                var now = Environment.TickCount64;
+                var left = _dc.BufferedAmount;
+                if (left < buffered && left > 0) progress = now; // still leaving
+                else if (left == 0 && buffered > 0) progress = now; // the last of it has just left
+                buffered = left;
+                if (now - progress > LastMessageWait.TotalMilliseconds || now - start > CloseLimit.TotalMilliseconds) return false;
+            }
+            return true;
         }
 
         /// <inheritdoc/>

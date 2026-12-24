@@ -8,13 +8,16 @@ namespace SpawnDev.Swarm.Handshake
     {
         /// <summary>Opens the handshake: version, hive, device key, nonce, registry seq.</summary>
         Hello = 1,
-        /// <summary>A registry wire form, sent by the side whose registry is newer.</summary>
+        /// <summary>
+        /// A registry wire form, sent by the side whose registry is newer. Between two handshake 5 peers: { more: bool, registry }, one
+        /// frame for each registry of <see cref="Registry.RegistryVerifier.CurrentProof"/> and last the current one (more = false).
+        /// </summary>
         Registry = 2,
         /// <summary>The handshake proof: a device signature over the transcript and the connection's DTLS fingerprints.</summary>
         Proof = 3,
         /// <summary>The sender is closing the handshake; the body is a reason.</summary>
         Reject = 4,
-        /// <summary>The sender's root rotation chain, each rotation with its era registry (handshake version 3).</summary>
+        /// <summary>The sender's root rotation chain, each rotation with its era registry (handshake version 3), and what proves that (5).</summary>
         Rotations = 5,
     }
 
@@ -50,7 +53,9 @@ namespace SpawnDev.Swarm.Handshake
         // a takeover. The Hello format is unchanged, so a 2 peer still parses a 3 Hello and receives a clean Reject(VersionTooOld).
         // 4: the session takes registry pushes (SwarmRegistrySync, service type 18 with the chain); a 3 peer is still accepted
         // (MinimumSupportedVersion) and is simply never sent one (it would close the session on the unknown type).
-        public const ushort CurrentVersion = 4;
+        // 5: registries travel with what proves them (RegistryExchange): the Registry step is one frame for each registry, oldest
+        // first, and the Rotations frame and the pushes carry proofs. Both sides use the forms of the lower of the two versions.
+        public const ushort CurrentVersion = 5;
 
         /// <summary>The oldest version this build still talks to (0.3.0 members announce 3).</summary>
         public const ushort MinimumSupportedVersion = 3;

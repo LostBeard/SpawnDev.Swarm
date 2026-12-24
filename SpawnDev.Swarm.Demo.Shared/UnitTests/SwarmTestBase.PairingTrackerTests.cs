@@ -37,6 +37,55 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// The new device gets the message that lets it in although the owner's side closes the connection right after it (Worf,
+        /// 2026-12-24, BrainSpawn on a busy PC: the owner's device said "enrolled", the new one ChannelClosed). A hive with a long
+        /// registry, so that the message is still under way when the owner's side is done.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Pairing_ViaTracker_EnrollmentArrivesBeforeTheClose()
+        {
+            var s = await NewSwarmAsync();
+            var members = new List<Registry.SwarmMember> { new(s.Root.PublicKey, Registry.SwarmRole.Owner, 100, "owner device", 1) };
+            for (int i = 0; i < 1000; i++) members.Add(new(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32), Registry.SwarmRole.Worker, 10, new string('d', 120), 1));
+            var v = await PairedVerifierAsync(s, await RegistryAsync(s, 1, members.ToArray()));
+            var host = new PairingHost(Crypto, s.Root, v);
+            var invite = host.CreateInvite(TimeSpan.FromSeconds(60), TrackerUrl);
+            var phone = await SwarmKey.GenerateAsync(Crypto);
+            var listen = host.ListenAsync(invite, _ => Task.FromResult(true), configureSocket: TrackerSocketOptions);
+            await Task.Delay(500);
+            var join = PairingGuest.JoinViaTrackerAsync(Crypto, invite, phone, "phone", configureSocket: TrackerSocketOptions, timeout: TimeSpan.FromSeconds(60));
+            var (hr, (gr, gv)) = (await listen, await join);
+            Expect(gr.Succeeded, $"guest: {gr.Outcome} ({gr.Detail}); host: {hr.Outcome} ({hr.Detail})");
+            Expect(hr.Outcome == PairingOutcome.Enrolled && hr.Detail == "enrolled", $"host: {hr.Outcome} ({hr.Detail})");
+            Expect(gv!.Current!.Members.Count == members.Count + 1, $"the new device's registry lists {gv.Current.Members.Count} devices");
+        }
+
+        /// <summary>
+        /// Both sides end on the same answer: when the owner says no, the new device hears "Declined" and not just a closed connection; when
+        /// the new device cannot use its enrollment (here: its invite carries another root), the owner hears that.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Pairing_ViaTracker_BothSidesHearTheReason()
+        {
+            var o = await NewOwnerAsync();
+            async Task<(PairingResult Host, PairingResult Guest)> PairAsync(bool confirm, Func<PairingInvite, PairingInvite> scan)
+            {
+                var invite = o.Host.CreateInvite(TimeSpan.FromSeconds(45), TrackerUrl);
+                var listen = o.Host.ListenAsync(invite, _ => Task.FromResult(confirm), configureSocket: TrackerSocketOptions);
+                await Task.Delay(500);
+                var join = PairingGuest.JoinViaTrackerAsync(Crypto, scan(invite), await SwarmKey.GenerateAsync(Crypto), "phone", configureSocket: TrackerSocketOptions, timeout: TimeSpan.FromSeconds(45));
+                return (await listen, (await join).Result);
+            }
+            var (h, g) = await PairAsync(confirm: false, i => i);
+            Expect(h.Outcome == PairingOutcome.Declined, $"host: {h.Outcome} ({h.Detail})");
+            Expect(g.Outcome == PairingOutcome.PeerRejected && g.Detail == nameof(PairingOutcome.Declined), $"guest: {g.Outcome} ({g.Detail}), expected PeerRejected (Declined)");
+            var other = await SwarmKey.GenerateAsync(Crypto);
+            (h, g) = await PairAsync(confirm: true, i => i with { RootOwnerPublicKey = other.PublicKey });
+            Expect(g.Outcome == PairingOutcome.RegistryRejected, $"guest: {g.Outcome} ({g.Detail}), expected RegistryRejected");
+            Expect(h.Outcome == PairingOutcome.PeerRejected && h.Detail.Contains(nameof(PairingOutcome.RegistryRejected)), $"host: {h.Outcome} ({h.Detail}), expected PeerRejected with the reason");
+        }
+
+        /// <summary>
         /// An invite past its expiry (plus InviteClockSkew) fails at once with TokenExpired, not after the 2-minute search for an owner
         /// that stopped listening (Lore, 2026-12-07). One inside the skew still searches, and is cut off at the expiry with TokenExpired.
         /// </summary>

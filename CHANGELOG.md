@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.17 (unreleased)
+
+Works with 0.3.0 and later. The handshake version goes from 4 to 5; an older member gets the messages it knows, so what is new below for
+co-owners needs 0.3.17 on both sides.
+
+- **Pairing: the message that lets the new device in could be lost** (found by Worf in BrainSpawn on a busy PC: the owner's device said
+  enrolled, the new one `ChannelClosed`). `ListenAsync` closed the connection right after its last message, and closing a connection
+  discards what the other side has not received yet. The same went for a reject reason, in pairing and in the handshake. The side that
+  sent the last message now keeps the connection until the other side, which has read it, closes (at most 5 s after the message left).
+  - The new device tells the owner's device when it cannot use its enrollment: `ListenAsync` then returns `PeerRejected` with the reason.
+  - Pairing over your own channel (`AcceptAsync`): on success the channel stays open and is yours, as before; let the new device's side
+    close first. `PairingGuest.JoinAsync` now closes the channel on every outcome but `Enrolled`.
+- **A co-owner can let a new device in** (Worf). The new device knows only the hive's root from the invite, and refused a registry
+  that a co-owner had signed (`SignerNotAuthorized`). A member that was away while an owner was added had the same trouble in the
+  handshake. A registry now travels with the registries that prove its signer, in pairing, in the handshake and in pushes. New:
+  `RegistryVerifier.CurrentProof`, `AcceptAsync(registry, proof)`, `AcceptRootRotationAsync(rotation, era, eraProof)`,
+  `CanIntroduceDevices(ownerKey)`. `PairingHost.CreateInvite` throws `InvalidOperationException` when this owner cannot let a device in,
+  which is so for a co-owner between a takeover and the first registry the new root signs.
+- **Two owners that change the hive while they cannot reach each other** (Worf) both signed the same number, each side refused the other's as
+  not newer, and the hive stayed split until somebody signed again; then one change was gone without a word. Now every device keeps
+  the same one as soon as they meet: the one that takes away the other's signer, else the root's, else the one whose signer's key comes
+  first. `RegistryVerifier.RegistryForked` tells which change was dropped, with both registries, also when one side had signed more
+  than the other. An owner's app compares `Dropped.Signer` with its own key and can make the change again.
+- **A restarted device forgot registries that a co-owner's co-owner had signed**, a removed device included, and went back to the last one
+  the root signed until it met another member. The trust state now holds what proves the current registry. A hive with more than one owner
+  gets a new format for it (`TrustStateFormatWithProof`), which older versions refuse; one with a single owner keeps the old one.
+  Keep `ExportTrustState()` from pairing on: a registry signed by a co-owner cannot be verified from the root alone.
+- `SwarmRelayer` without a `SwarmRegistrySync` closed the session on a push that carried a rotation chain; it now takes every kind.
+
 ## 0.3.16 (2026-12-17)
 
 Wire-compatible with 0.3.15.

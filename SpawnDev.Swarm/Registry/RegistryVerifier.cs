@@ -14,7 +14,10 @@ namespace SpawnDev.Swarm.Registry
         Malformed,
         /// <summary>The hive id does not match this device's hive.</summary>
         WrongHive,
-        /// <summary>The sequence is not greater than the current verified one (for a rotation: it is the one already accepted).</summary>
+        /// <summary>
+        /// The sequence is not greater than the current verified one, or it is equal and the current one stands (see
+        /// <see cref="RegistryVerifier.RegistryForked"/>). For a rotation: it is the one already accepted.
+        /// </summary>
         NotNewer,
         /// <summary>The signer is neither the pinned root nor an owner listed in the current verified registry.</summary>
         SignerNotAuthorized,
@@ -50,6 +53,20 @@ namespace SpawnDev.Swarm.Registry
     public sealed record RotationConflict(RootRotation Accepted, RootRotation Rival);
 
     /// <summary>
+    /// Two owners changed the hive while they could not reach each other. Only one change can stand: <see cref="Kept"/> is in force, or leads
+    /// to what is, and <see cref="Dropped"/> is not. The owner that signed <see cref="Dropped"/>
+    /// (<see cref="SwarmRegistry.Signer"/>) has to make its change again, on top of <see cref="RegistryVerifier.Current"/>, if it is still wanted.
+    /// </summary>
+    public sealed record RegistryFork(SwarmRegistry Dropped, SwarmRegistry Kept);
+
+    /// <summary>Names one registry: its number and the SHA-256 of its signed bytes. Two owners can sign the same number, not the same id.</summary>
+    internal readonly record struct RegistryRef(ulong Seq, byte[] Id)
+    {
+        public static RegistryRef Of(SwarmRegistry registry) => new(registry.Seq, SHA256.HashData(registry.ToSignedBytes()));
+        public bool Is(RegistryRef other) => Seq == other.Seq && Id.AsSpan().SequenceEqual(other.Id);
+    }
+
+    /// <summary>
     /// Applies PLAN-Swarm.md's registry acceptance and root rotation rules. A device holds its hive id, its pinned root owner
     /// key, and its current verified registry (none before pairing completes). There is no "accept anything when empty"
     /// path: with no current registry, only the pinned root may sign.
@@ -77,13 +94,41 @@ namespace SpawnDev.Swarm.Registry
         private readonly List<byte[]> _resolvedRoots = new();
         // The last registry signed by the pinned root (restores re-verify from it).
         private SwarmRegistry? _anchor;
+        // What proves Current to a device that does not know its signer yet (see ProofPath). Replaced whole, never changed in place.
+        private ProofState _proof;
+        // The last registries Current follows from, oldest first and ending in it, as far as this device knows. It travels with the registry,
+        // so a device that holds one of the same number that is NOT among them knows its own was dropped (RegistryForked).
+        private List<RegistryRef> _history = new();
+        // Registries with Current's number that lost against it here: each is judged and reported once.
+        private readonly List<byte[]> _rivals = new();
+        private const int MaxRivals = 32;
+        // The gate serializes changes; this lock lets readers outside the gate (exports, pushes) see each change whole.
+        private readonly object _state = new();
 
-        private sealed record ChainLink(RootRotation Rotation, SwarmRegistry? Era);
+        /// <summary>The most registries <see cref="CurrentProof"/> holds, and the most <see cref="AcceptAsync(byte[], IReadOnlyList{byte[]})"/> takes.</summary>
+        public const int MaxProofLength = 32;
+
+        /// <summary>The most entries of <see cref="History"/>.</summary>
+        internal const int MaxHistory = 32;
+
+        /// <summary>An accepted rotation, the registry current when it was accepted, and what proves that registry (as <see cref="CurrentProof"/>).</summary>
+        internal sealed record ChainLink(RootRotation Rotation, SwarmRegistry? Era, IReadOnlyList<SwarmRegistry> EraProof);
+
+        /// <summary>
+        /// <para><paramref name="Path"/>: registries, oldest first, ending in the current one. Each is acceptable to a device that holds
+        /// the one before it, and the first is signed by the pinned root (or, right after a root rotation, is the registry that was
+        /// current then).</para>
+        /// <para><paramref name="Since"/>: for every key that may sign the next registry, the index in <paramref name="Path"/> of the
+        /// registry from which on it could, without a break; -1 for the pinned root, which needs none. A registry signed by that key
+        /// is acceptable to every device that holds that one or a newer one, so the path to it goes through there and no further:
+        /// that keeps the path as short as the number of times an owner made an owner since the root last signed.</para>
+        /// </summary>
+        private sealed record ProofState(IReadOnlyList<SwarmRegistry> Path, IReadOnlyDictionary<string, int> Since);
 
         /// <summary>This device's hive id (derived from the original root; it survives root rotation).</summary>
         public byte[] HiveId { get; }
 
-        /// <summary>The pinned root owner public key. It changes only through <see cref="AcceptRootRotationAsync"/> or <see cref="ResolveConflictAsync"/>.</summary>
+        /// <summary>The pinned root owner public key. It changes only through <see cref="AcceptRootRotationAsync(byte[], byte[])"/> or <see cref="ResolveConflictAsync"/>.</summary>
         public byte[] PinnedRoot { get; private set; }
 
         /// <summary>The current verified registry, or null before the first one is accepted.</summary>
@@ -93,16 +138,51 @@ namespace SpawnDev.Swarm.Registry
         public ulong RootRotationSeq { get; private set; }
 
         /// <summary>The accepted rotations, oldest first.</summary>
-        public IReadOnlyList<RootRotation> RotationChain => _chain.Select(l => l.Rotation).ToList();
+        public IReadOnlyList<RootRotation> RotationChain { get { lock (_state) return _chain.Select(l => l.Rotation).ToList(); } }
 
         /// <summary>
         /// The accepted rotations, oldest first, each with its era registry (the one current when it was accepted; for a takeover
         /// the registry that authorised it). The handshake sends these so a peer pinned to an older root can follow.
         /// </summary>
-        public IReadOnlyList<(RootRotation Rotation, SwarmRegistry? Era)> RotationLinks => _chain.Select(l => (l.Rotation, l.Era)).ToList();
+        public IReadOnlyList<(RootRotation Rotation, SwarmRegistry? Era)> RotationLinks { get { lock (_state) return _chain.Select(l => (l.Rotation, l.Era)).ToList(); } }
+
+        /// <summary>The accepted rotations with their era registries and what proves those.</summary>
+        internal IReadOnlyList<ChainLink> Links { get { lock (_state) return _chain.ToList(); } }
+
+        /// <summary>
+        /// The registries that prove <see cref="Current"/> to a device that does not know its signer yet, oldest first, without
+        /// <see cref="Current"/> itself. Empty when the pinned root signed <see cref="Current"/>. When a co-owner signed it, a device
+        /// that has only the pinned root (one being paired), or that was away when that co-owner was added, needs these first: pass
+        /// them with the registry to <see cref="AcceptAsync(byte[], IReadOnlyList{byte[]})"/>. Pairing, the handshake and registry
+        /// pushes send them.
+        /// </summary>
+        public IReadOnlyList<SwarmRegistry> CurrentProof { get { var path = ProofPath; return path.Take(path.Count - 1).ToList(); } }
+
+        /// <summary><see cref="CurrentProof"/> followed by <see cref="Current"/>, as one snapshot. Empty without a current registry.</summary>
+        internal IReadOnlyList<SwarmRegistry> ProofPath { get { lock (_state) return _proof.Path; } }
+
+        /// <summary><see cref="ProofPath"/> and <see cref="History"/> of the same moment.</summary>
+        internal (IReadOnlyList<SwarmRegistry> Path, IReadOnlyList<RegistryRef> History) CurrentWithHistory { get { lock (_state) return (_proof.Path, _history.ToList()); } }
+
+        /// <summary>The registries <see cref="Current"/> follows from as far as this device knows, oldest first, ending in <see cref="Current"/>.</summary>
+        internal IReadOnlyList<RegistryRef> History { get { lock (_state) return _history.ToList(); } }
+
+        /// <summary>
+        /// True when the owner <paramref name="ownerPublicKey"/> can bring in a new device: the current registry lets it sign, and what
+        /// it signs can be proven from the pinned root alone, which is all a new device has (from the invite). False for a co-owner
+        /// right after a root rotation, until the new root has signed a registry.
+        /// </summary>
+        public bool CanIntroduceDevices(byte[] ownerPublicKey)
+        {
+            lock (_state)
+            {
+                if (Current == null || !_proof.Since.TryGetValue(Convert.ToHexString(ownerPublicKey), out var since)) return false;
+                return since < 0 || _proof.Path[0].Signer.AsSpan().SequenceEqual(PinnedRoot);
+            }
+        }
 
         /// <summary>The rotations an owner refused when resolving conflicts on this device (refused again whenever re-delivered).</summary>
-        public IReadOnlyList<RootRotation> RefusedRotations => _refused.ToList();
+        public IReadOnlyList<RootRotation> RefusedRotations { get { lock (_state) return _refused.ToList(); } }
 
         /// <summary>The unresolved rotation conflict, or null.</summary>
         public RotationConflict? Conflict { get; private set; }
@@ -116,15 +196,61 @@ namespace SpawnDev.Swarm.Registry
             _crypto = crypto;
             HiveId = (byte[])hiveId.Clone();
             PinnedRoot = (byte[])pinnedRoot.Clone();
+            _proof = RootOnly(PinnedRoot);
+        }
+
+        private static ProofState RootOnly(byte[] root) => new(Array.Empty<SwarmRegistry>(), new Dictionary<string, int> { [Convert.ToHexString(root)] = -1 });
+
+        // The keys that may sign the next registry while `registry` is the current one (rule 3).
+        private HashSet<string> SignersUnder(SwarmRegistry registry)
+        {
+            var keys = registry.Owners.Select(o => o.OwnerPublicKey).Where(registry.IsActiveOwner).ToList();
+            if (!registry.IsRevoked(PinnedRoot)) keys.Add(PinnedRoot);
+            return keys.Where(k => !IsSuperseded(k)).Select(Convert.ToHexString).ToHashSet();
+        }
+
+        // The proof after `prior`'s last registry is followed by `accepted`. `signers`: who may sign after it.
+        private static ProofState Extend(ProofState prior, SwarmRegistry accepted, HashSet<string> signers)
+        {
+            var from = prior.Since.GetValueOrDefault(Convert.ToHexString(accepted.Signer), -1);
+            var path = prior.Path.Take(from + 1).Append(accepted).ToList();
+            var at = from + 1;
+            var since = signers.ToDictionary(k => k, k => prior.Since.TryGetValue(k, out var i) ? Math.Min(i, at) : at);
+            var over = path.Count - (MaxProofLength + 1);
+            if (over > 0)
+            {
+                // Bounded: more than MaxProofLength owners made by owners in a row. Members that are not that far behind are still
+                // served; a new device is not, until the root signs (CanIntroduceDevices says so).
+                path.RemoveRange(0, over);
+                since = since.ToDictionary(kv => kv.Key, kv => kv.Value < 0 ? -1 : Math.Max(0, kv.Value - over));
+            }
+            return new ProofState(path, since);
+        }
+
+        // The pin moved: the proof starts again at the current registry, which every device that follows the rotation gets with it.
+        private void RebaseProof()
+        {
+            var since = Current == null ? new Dictionary<string, int>() : SignersUnder(Current).ToDictionary(k => k, _ => 0);
+            if (Current == null || !Current.IsRevoked(PinnedRoot)) since[Convert.ToHexString(PinnedRoot)] = -1;
+            _proof = new ProofState(Current == null ? Array.Empty<SwarmRegistry>() : new[] { Current }, since);
         }
 
         /// <summary>
-        /// Raised after a registry is adopted as <see cref="Current"/> (always strictly newer than the one before), whichever path delivered
-        /// it: a handshake, pairing, relayed sync or the app. Lets an app keep the newest registry for its next start (a member that only
+        /// Raised after a registry is adopted as <see cref="Current"/> (newer than the one before, or the one that stands of two with the same
+        /// number: see <see cref="RegistryForked"/>), whichever path delivered it: a handshake, pairing, relayed sync or the app. Lets an app keep the newest registry for its next start (a member that only
         /// kept registries handed to it directly restarted with an older one; Lore, 2026-12-01). Raised synchronously on the accepting
         /// path: handlers must return quickly and not throw (an exception is swallowed so it never fails that path).
         /// </summary>
         public event Action<SwarmRegistry>? Accepted;
+
+        /// <summary>
+        /// Raised when this device learns that two owners changed the hive while apart and that one change was dropped: once for each
+        /// registry dropped (not for one whose signer the kept registry removes, on a device that had the kept one first). An owner's app compares the <see cref="RegistryFork.Dropped"/> signer with its own key and tells its
+        /// person, who can make the change again. Of two registries with the same number every device keeps the same one: the one that takes
+        /// away the other's signer; else the pinned root's; else the one whose signer's key comes first. A registry with a higher number
+        /// stands against one with a lower. Same rules as <see cref="Accepted"/>, and raised after it.
+        /// </summary>
+        public event Action<RegistryFork>? RegistryForked;
 
         /// <summary>Raised after a rotation re-pins the root. Same rules as <see cref="Accepted"/>.</summary>
         public event Action<RootRotation>? RootRotated;
@@ -154,44 +280,127 @@ namespace SpawnDev.Swarm.Registry
         }
 
         /// <summary>Checks a registry against every rule and adopts it as <see cref="Current"/> only when all pass.</summary>
-        public async Task<RegistryDecision> AcceptAsync(byte[] registryWire)
+        public Task<RegistryDecision> AcceptAsync(byte[] registryWire) => AcceptAsync(registryWire, Array.Empty<byte[]>());
+
+        /// <summary>
+        /// As <see cref="AcceptAsync(byte[])"/>, for a registry that comes with its <paramref name="proof"/> (the sender's
+        /// <see cref="CurrentProof"/>). When this device does not know the signer as an owner, the proof's registries are taken in
+        /// order first, each under the same rules as any registry, so nothing is accepted that would not have been if this device had
+        /// been there when it was signed. <see cref="Accepted"/> is raised once, for the newest one adopted. The answer is about
+        /// <paramref name="registryWire"/>; registries of the proof that were adopted stay adopted when it is refused.
+        /// </summary>
+        public Task<RegistryDecision> AcceptAsync(byte[] registryWire, IReadOnlyList<byte[]> proof) => AcceptAsync(registryWire, proof, null);
+
+        /// <summary>As the public overload, with the sender's <see cref="History"/> (null: it sent none).</summary>
+        internal async Task<RegistryDecision> AcceptAsync(byte[] registryWire, IReadOnlyList<byte[]> proof, IReadOnlyList<RegistryRef>? history)
         {
+            if (proof.Count > MaxProofLength) return RegistryDecision.Malformed;
             SwarmRegistry candidate;
-            try { candidate = SwarmRegistry.FromWire(registryWire); }
+            List<SwarmRegistry> steps;
+            try { candidate = SwarmRegistry.FromWire(registryWire); steps = proof.Select(SwarmRegistry.FromWire).ToList(); }
             catch (CanonicalFormatException) { return RegistryDecision.Malformed; }
 
             await _gate.WaitAsync().ConfigureAwait(false);
             try
             {
-                var decision = await AcceptCoreAsync(candidate).ConfigureAwait(false);
-                if (decision == RegistryDecision.Accepted)
+                var before = Current;
+                var decision = await EvaluateAsync(candidate).ConfigureAwait(false);
+                if (steps.Count > 0 && decision is RegistryDecision.SignerNotAuthorized or RegistryDecision.SignerRevoked)
                 {
+                    foreach (var step in steps)
+                    {
+                        // One this device cannot use (it is past it already, say) is skipped: only the registry itself counts in the end.
+                        decision = await EvaluateAsync(step).ConfigureAwait(false);
+                        if (decision == RegistryDecision.Accepted) Adopt(step);
+                        else if (decision == RegistryDecision.BadSignature) break;
+                    }
+                    if (decision != RegistryDecision.BadSignature) decision = await EvaluateAsync(candidate).ConfigureAwait(false);
+                }
+                // Of the sender's history only what leads to this registry counts.
+                if (history != null && (history.Count == 0 || !history[^1].Is(RegistryRef.Of(candidate)))) history = null;
+                if (decision == RegistryDecision.Accepted) Adopt(candidate, history);
+                RegistryFork? fork = null;
+                if (decision == RegistryDecision.NotNewer && await IsNewRivalAsync(candidate).ConfigureAwait(false)) fork = new RegistryFork(candidate, Current!);
+                if (Current is { } current && !ReferenceEquals(current, before))
+                {
+                    if (before != null && !Follows(current, before, history)) fork = new RegistryFork(before, current);
+                    Raise(Accepted, current);
+                    RaiseChanged();
                     // A held takeover may be authorised now.
                     // Known owners first. Two held takeovers that both become valid are two owners taking over at once: the
                     // first is accepted and the second raises the conflict, as it would arriving any other way.
-                    var current = Current!;
                     foreach (var held in _pending.Values.SelectMany(l => l).OrderBy(h => current.IsActiveOwner(h.EffectiveSigner) ? 0 : 1).ToList())
-                        await AcceptRotationCoreAsync(held, null).ConfigureAwait(false);
+                        await AcceptRotationCoreAsync(held, null, Array.Empty<SwarmRegistry>()).ConfigureAwait(false);
                 }
+                if (fork != null) Raise(RegistryForked, fork);
                 return decision;
             }
             finally { _gate.Release(); }
         }
 
-        private async Task<RegistryDecision> AcceptCoreAsync(SwarmRegistry candidate)
+        // False when it is known that `now` does not follow from `before`: same number, or the sender's history has another one in its place.
+        private static bool Follows(SwarmRegistry now, SwarmRegistry before, IReadOnlyList<RegistryRef>? history)
+        {
+            if (now.Seq == before.Seq) return false;
+            var mine = RegistryRef.Of(before);
+            return history == null || history.All(h => h.Seq != mine.Seq || h.Is(mine));
+        }
+
+        // A genuine registry with Current's number that lost against it and was not seen before (remembered from here on).
+        private async Task<bool> IsNewRivalAsync(SwarmRegistry candidate)
+        {
+            if (Current == null || candidate.Seq != Current.Seq || !SignersUnder(Current).Contains(Convert.ToHexString(candidate.Signer))) return false;
+            var id = RegistryRef.Of(candidate);
+            if (id.Is(RegistryRef.Of(Current)) || _rivals.Count >= MaxRivals || _rivals.Any(r => r.AsSpan().SequenceEqual(id.Id))) return false;
+            if (!await SwarmKey.VerifyAsync(_crypto, candidate.Signer, candidate.ToSignedBytes(), candidate.Signature).ConfigureAwait(false)) return false;
+            _rivals.Add(id.Id);
+            return true;
+        }
+
+        // Of two registries with the same number, whether `candidate` stands. Every device must answer alike whichever it saw first, so this
+        // looks at nothing but the two and the pin. Taking an owner's rights away beats what that owner signed meanwhile: a lost device
+        // cannot undo its own removal by signing the same number. When each removes the other's signer neither side yields; the root settles it.
+        private bool Replaces(SwarmRegistry candidate, SwarmRegistry current)
+        {
+            if (!SignersUnder(current).Contains(Convert.ToHexString(candidate.Signer))) return false;
+            var id = RegistryRef.Of(candidate);
+            if (_rivals.Any(r => r.AsSpan().SequenceEqual(id.Id))) return false; // left for another before: never back and forth
+            if (!SignersUnder(candidate).Contains(Convert.ToHexString(current.Signer))) return true;
+            var byRoot = candidate.Signer.AsSpan().SequenceEqual(PinnedRoot);
+            if (byRoot != current.Signer.AsSpan().SequenceEqual(PinnedRoot)) return byRoot;
+            var order = candidate.Signer.AsSpan().SequenceCompareTo(current.Signer);
+            return (order != 0 ? order : id.Id.AsSpan().SequenceCompareTo(RegistryRef.Of(current).Id)) < 0;
+        }
+
+        // Makes an evaluated (Accepted) registry the current one. Raises nothing.
+        private void Adopt(SwarmRegistry registry, IReadOnlyList<RegistryRef>? history = null)
+        {
+            lock (_state)
+            {
+                if (Current == null || registry.Seq > Current.Seq) _rivals.Clear();
+                else if (_rivals.Count < MaxRivals) _rivals.Add(RegistryRef.Of(Current).Id);
+                // Without the sender's word the next number is taken to follow Current (it does when it was signed here); after a gap, or
+                // in place of Current, what lies before is not known.
+                var known = history != null ? history.Take(history.Count - 1)
+                    : Current != null && registry.Seq == Current.Seq + 1 ? _history : Enumerable.Empty<RegistryRef>();
+                if (history is { Count: > 1 }) known = _history.Where(h => h.Seq < history[0].Seq).Concat(known);
+                _history = known.Append(RegistryRef.Of(registry)).TakeLast(MaxHistory).ToList();
+                Current = registry;
+                if (registry.Signer.AsSpan().SequenceEqual(PinnedRoot))
+                {
+                    _anchor = registry;
+                    // The new root may list a superseded root as an owner again on purpose.
+                    _superseded.RemoveAll(k => registry.IsActiveOwner(k));
+                }
+                _proof = Extend(_proof, registry, SignersUnder(registry));
+            }
+        }
+
+        private async Task<RegistryDecision> EvaluateAndAdoptAsync(SwarmRegistry candidate)
         {
             var decision = await EvaluateAsync(candidate).ConfigureAwait(false);
-            if (decision != RegistryDecision.Accepted) return decision;
-            Current = candidate;
-            if (candidate.Signer.AsSpan().SequenceEqual(PinnedRoot))
-            {
-                _anchor = candidate;
-                // The new root may list a superseded root as an owner again on purpose.
-                _superseded.RemoveAll(k => candidate.IsActiveOwner(k));
-            }
-            Raise(Accepted, candidate);
-            RaiseChanged();
-            return RegistryDecision.Accepted;
+            if (decision == RegistryDecision.Accepted) Adopt(candidate);
+            return decision;
         }
 
         private async Task<RegistryDecision> EvaluateAsync(SwarmRegistry candidate)
@@ -202,8 +411,10 @@ namespace SpawnDev.Swarm.Registry
             // While a fork is unresolved, nothing is trusted to move forward.
             if (IsConflicted) return RegistryDecision.Conflicted;
 
-            // 2. Strictly newer than the current verified registry. The first one must have seq >= 1.
-            if (Current != null ? candidate.Seq <= Current.Seq : candidate.Seq == 0) return RegistryDecision.NotNewer;
+            // 2. Strictly newer than the current verified registry, or the one that stands of two with its number. The first one must
+            //    have seq >= 1.
+            if (Current != null ? candidate.Seq < Current.Seq || candidate.Seq == Current.Seq && !Replaces(candidate, Current) : candidate.Seq == 0)
+                return RegistryDecision.NotNewer;
 
             // 3. The signer is the pinned root, or an owner listed in the CURRENT verified registry, and in either case not
             //    revoked in it, nor a root superseded by a takeover. Without a current registry only the pinned root qualifies.
@@ -239,22 +450,33 @@ namespace SpawnDev.Swarm.Registry
         /// Optionally, the registry that authorised it (what the sender held when it accepted it; the handshake supplies it). Needed
         /// to judge a RIVAL takeover bound to a registry newer than this device's era for that root, so the fork is still detected.
         /// </param>
-        public async Task<RegistryDecision> AcceptRootRotationAsync(byte[] rotationWire, byte[]? eraRegistryWire = null)
+        public Task<RegistryDecision> AcceptRootRotationAsync(byte[] rotationWire, byte[]? eraRegistryWire = null) =>
+            AcceptRootRotationAsync(rotationWire, eraRegistryWire, Array.Empty<byte[]>());
+
+        /// <summary>
+        /// As <see cref="AcceptRootRotationAsync(byte[], byte[])"/>, with the registries that prove <paramref name="eraRegistryWire"/>
+        /// (the sender's <see cref="CurrentProof"/> when it accepted the rotation): a rival's authorising registry may be signed by a
+        /// co-owner this device never saw being added.
+        /// </summary>
+        public async Task<RegistryDecision> AcceptRootRotationAsync(byte[] rotationWire, byte[]? eraRegistryWire, IReadOnlyList<byte[]> eraProof)
         {
+            if (eraProof.Count > MaxProofLength) return RegistryDecision.Malformed;
             RootRotation rotation;
             SwarmRegistry? era = null;
+            List<SwarmRegistry> proof;
             try
             {
                 rotation = RootRotation.FromWire(rotationWire);
                 if (eraRegistryWire is { Length: > 0 }) era = SwarmRegistry.FromWire(eraRegistryWire);
+                proof = eraProof.Select(SwarmRegistry.FromWire).ToList();
             }
             catch (CanonicalFormatException) { return RegistryDecision.Malformed; }
             await _gate.WaitAsync().ConfigureAwait(false);
-            try { return await AcceptRotationCoreAsync(rotation, era).ConfigureAwait(false); }
+            try { return await AcceptRotationCoreAsync(rotation, era, proof).ConfigureAwait(false); }
             finally { _gate.Release(); }
         }
 
-        private async Task<RegistryDecision> AcceptRotationCoreAsync(RootRotation rotation, SwarmRegistry? suppliedEra)
+        private async Task<RegistryDecision> AcceptRotationCoreAsync(RootRotation rotation, SwarmRegistry? suppliedEra, IReadOnlyList<SwarmRegistry> suppliedProof)
         {
             if (!rotation.HiveId.AsSpan().SequenceEqual(HiveId)) return RegistryDecision.WrongHive;
 
@@ -271,15 +493,20 @@ namespace SpawnDev.Swarm.Registry
                 // supplies, when that registry is a valid successor of the era (signed by the old root, or by an owner active in the
                 // era). Otherwise two takeovers citing different registries would split the hive silently (Data).
                 var rivalEra = link.Era;
-                if (rotation.IsTakeover && suppliedEra != null && (rivalEra == null || suppliedEra.Seq > rivalEra.Seq)
-                    && await IsValidSuccessorAsync(suppliedEra, link.Rotation.OldRoot, rivalEra).ConfigureAwait(false))
-                    rivalEra = suppliedEra;
+                if (rotation.IsTakeover && suppliedEra != null && (rivalEra == null || suppliedEra.Seq > rivalEra.Seq))
+                {
+                    // Its signer may be an owner made after that era: follow the supplied proof from the era to it, by the same rule.
+                    var prior = rivalEra;
+                    foreach (var step in suppliedProof)
+                        if (step.Seq < suppliedEra.Seq && await IsValidSuccessorAsync(step, link.Rotation.OldRoot, prior).ConfigureAwait(false)) prior = step;
+                    if (await IsValidSuccessorAsync(suppliedEra, link.Rotation.OldRoot, prior).ConfigureAwait(false)) rivalEra = suppliedEra;
+                }
                 // Only a rival valid in that root's era raises a conflict; junk would otherwise freeze a hive for free (Data).
                 var validity = await ValidateAsync(rotation, rivalEra, rivalCheck: true).ConfigureAwait(false);
                 if (validity != RegistryDecision.Accepted) return validity;
                 if (Conflict == null)
                 {
-                    Conflict = new RotationConflict(link.Rotation, rotation);
+                    lock (_state) Conflict = new RotationConflict(link.Rotation, rotation);
                     Raise(RotationConflicted, Conflict);
                     RaiseChanged();
                 }
@@ -313,12 +540,16 @@ namespace SpawnDev.Swarm.Registry
             var decision = await ValidateAsync(rotation, Current, rivalCheck: false).ConfigureAwait(false);
             if (decision != RegistryDecision.Accepted) return decision;
 
-            _chain.Add(new ChainLink(rotation, Current));
-            if (rotation.IsTakeover) _superseded.Add((byte[])rotation.OldRoot.Clone());
+            lock (_state)
+            {
+                _chain.Add(new ChainLink(rotation, Current, CurrentProof));
+                if (rotation.IsTakeover) _superseded.Add((byte[])rotation.OldRoot.Clone());
+                PinnedRoot = (byte[])rotation.NewRoot.Clone();
+                RootRotationSeq = rotation.Seq;
+                _anchor = null; // nothing is signed by the new root yet
+                RebaseProof();
+            }
             _pending.Clear(); // the pin moved: nothing held for an older root applies any more
-            PinnedRoot = (byte[])rotation.NewRoot.Clone();
-            RootRotationSeq = rotation.Seq;
-            _anchor = null; // nothing is signed by the new root yet
             Raise(RootRotated, rotation);
             RaiseChanged();
             return RegistryDecision.Accepted;
@@ -348,17 +579,21 @@ namespace SpawnDev.Swarm.Registry
         /// previous new root), and it ends at the pin. Taking it in also lets this device refuse superseded roots and see forks.
         /// Does nothing (returns 0) when this device already has a chain, or the chain does not pass through its pin.
         /// </summary>
-        public async Task<int> AcceptHistoryAsync(IReadOnlyList<(byte[] Rotation, byte[] Era)> links)
+        public Task<int> AcceptHistoryAsync(IReadOnlyList<(byte[] Rotation, byte[] Era)> links) =>
+            AcceptHistoryAsync(links.Select(l => new RotationLinkWire(l.Rotation, l.Era, Array.Empty<byte[]>())).ToList());
+
+        /// <summary>As the public overload, for links that carry their era registry's proof (kept, to pass on with the chain).</summary>
+        internal async Task<int> AcceptHistoryAsync(IReadOnlyList<RotationLinkWire> links)
         {
             if (links.Count == 0) return 0;
             await _gate.WaitAsync().ConfigureAwait(false);
             try
             {
                 if (_chain.Count > 0) return 0;
-                var parsed = new List<(RootRotation Rotation, SwarmRegistry? Era)>();
-                foreach (var (rotationWire, eraWire) in links)
+                var parsed = new List<ChainLink>();
+                foreach (var l in links)
                 {
-                    try { parsed.Add((RootRotation.FromWire(rotationWire), eraWire.Length == 0 ? null : SwarmRegistry.FromWire(eraWire))); }
+                    try { parsed.Add(new ChainLink(RootRotation.FromWire(l.Rotation), l.Era.Length == 0 ? null : SwarmRegistry.FromWire(l.Era), l.EraProof.Select(SwarmRegistry.FromWire).ToList())); }
                     catch (CanonicalFormatException) { return 0; }
                 }
                 var end = parsed.FindLastIndex(l => l.Rotation.NewRoot.AsSpan().SequenceEqual(PinnedRoot));
@@ -370,14 +605,19 @@ namespace SpawnDev.Swarm.Registry
                     if (i > 0 && !rotation.OldRoot.AsSpan().SequenceEqual(parsed[i - 1].Rotation.NewRoot)) return 0;
                     if (!await SwarmKey.VerifyAsync(_crypto, rotation.EffectiveSigner, rotation.ToSignedBytes(), rotation.Signature).ConfigureAwait(false)) return 0;
                 }
-                for (int i = 0; i <= end; i++)
+                lock (_state)
                 {
-                    _chain.Add(new ChainLink(parsed[i].Rotation, parsed[i].Era));
-                    if (parsed[i].Rotation.IsTakeover) _superseded.Add((byte[])parsed[i].Rotation.OldRoot.Clone());
+                    for (int i = 0; i <= end; i++)
+                    {
+                        _chain.Add(parsed[i]);
+                        if (parsed[i].Rotation.IsTakeover) _superseded.Add((byte[])parsed[i].Rotation.OldRoot.Clone());
+                    }
+                    RootRotationSeq = Math.Max(RootRotationSeq, parsed[end].Rotation.Seq);
+                    // The pinned root's own registry may list a superseded root as an owner again on purpose (as in Adopt). That is the
+                    // last one IT signed: the current one may be a co-owner's.
+                    if (_anchor is { } anchor) _superseded.RemoveAll(anchor.IsActiveOwner);
+                    _proof = _proof with { Since = _proof.Since.Where(kv => !IsSuperseded(Convert.FromHexString(kv.Key))).ToDictionary(kv => kv.Key, kv => kv.Value) };
                 }
-                RootRotationSeq = Math.Max(RootRotationSeq, parsed[end].Rotation.Seq);
-                // The pinned root's own registry may list a superseded root as an owner again on purpose (as in AcceptCoreAsync).
-                if (Current != null && Current.Signer.AsSpan().SequenceEqual(PinnedRoot)) _superseded.RemoveAll(k => Current.IsActiveOwner(k));
                 RaiseChanged();
                 return end + 1;
             }
@@ -431,23 +671,29 @@ namespace SpawnDev.Swarm.Registry
                 else if (chosen.SameAs(conflict.Rival)) { keep = conflict.Rival; drop = conflict.Accepted; }
                 else throw new ArgumentException("The chosen rotation is not one of the two contenders.", nameof(chosen));
 
-                if (ReferenceEquals(keep, conflict.Rival))
+                lock (_state)
                 {
-                    var index = _chain.FindIndex(l => l.Rotation.SameAs(conflict.Accepted));
-                    var era = _chain[index].Era;
-                    _chain.RemoveRange(index, _chain.Count - index);
-                    _chain.Add(new ChainLink(keep, era));
-                    Current = era;
-                    _anchor = null;
-                    PinnedRoot = (byte[])keep.NewRoot.Clone();
-                    RootRotationSeq = keep.Seq;
-                    _superseded.Clear();
-                    foreach (var l in _chain.Where(l => l.Rotation.IsTakeover)) _superseded.Add((byte[])l.Rotation.OldRoot.Clone());
+                    if (ReferenceEquals(keep, conflict.Rival))
+                    {
+                        var index = _chain.FindIndex(l => l.Rotation.SameAs(conflict.Accepted));
+                        var fork = _chain[index];
+                        _chain.RemoveRange(index, _chain.Count - index);
+                        _chain.Add(fork with { Rotation = keep });
+                        Current = fork.Era;
+                        _history = Current == null ? new() : new() { RegistryRef.Of(Current) };
+                        _rivals.Clear();
+                        _anchor = null;
+                        PinnedRoot = (byte[])keep.NewRoot.Clone();
+                        RootRotationSeq = keep.Seq;
+                        _superseded.Clear();
+                        foreach (var l in _chain.Where(l => l.Rotation.IsTakeover)) _superseded.Add((byte[])l.Rotation.OldRoot.Clone());
+                        RebaseProof();
+                    }
+                    _refused.Add(drop);
+                    _resolvedRoots.Add((byte[])conflict.Accepted.OldRoot.Clone());
+                    Conflict = null;
                 }
-                _refused.Add(drop);
-                _resolvedRoots.Add((byte[])conflict.Accepted.OldRoot.Clone());
                 _pending.Clear();
-                Conflict = null;
             }
             finally { _gate.Release(); }
             if (ConflictResolved is { } handlers)
@@ -457,38 +703,61 @@ namespace SpawnDev.Swarm.Registry
 
         // ------------------------------------------------------------------ trust state
 
-        /// <summary>The leading format byte of <see cref="ExportTrustState"/>. A blob with another value is refused, never misread.</summary>
+        /// <summary>The leading format byte of <see cref="ExportTrustState"/>. A blob with an unknown value is refused, never misread.</summary>
         public const byte TrustStateFormat = 1;
 
         /// <summary>
+        /// The leading format byte of a trust state that <see cref="TrustStateFormat"/> cannot hold: one of a hive with more than one owner
+        /// (0.3.17), with what proves the current registry and which ones it follows. A hive with one owner keeps the format an older
+        /// version still reads.
+        /// </summary>
+        public const byte TrustStateFormatWithProof = 2;
+
+        // Format 1 holds the pinned root's last registry and the current one: enough while nobody but the root can sign.
+        private bool FitsFormat1() => _chain.All(l => l.EraProof.Count == 0) && _proof.Path.Count <= 1 && _proof.Since.Count <= 1
+            && (Current == null || ReferenceEquals(Current, _anchor) || ReferenceEquals(Current, _chain.LastOrDefault()?.Era));
+
+        /// <summary>
         /// Everything this device trusts, as one blob to keep next to the membership: the pin, the rotation chain with each
-        /// rotation's era registry, the current registry and the last one signed by the pinned root, superseded roots, refused
-        /// rotations, and an unresolved conflict (so a restart cannot forget it; Data). Restore with <see cref="RestoreAsync"/>.
+        /// rotation's era registry, the current registry and what proves it from the pinned root (<see cref="CurrentProof"/>),
+        /// superseded roots, refused rotations, and an unresolved conflict (so a restart cannot forget it; Data). Restore with
+        /// <see cref="RestoreAsync"/>. Keep it from the pairing on: the current registry alone cannot be verified after a restart
+        /// when a co-owner signed it.
         /// </summary>
         public byte[] ExportTrustState()
         {
-            var w = new CanonicalWriter().Tag(DomainTags.TrustState)
-                .Bytes(HiveId).Bytes(PinnedRoot).U64(RootRotationSeq)
-                .Bytes(Current?.ToWire() ?? Array.Empty<byte>())
-                .Bytes(_anchor?.ToWire() ?? Array.Empty<byte>())
-                .List(_chain, (x, l) => x.Bytes(l.Rotation.ToWire()).Bytes(l.Era?.ToWire() ?? Array.Empty<byte>()))
-                .List(_superseded, (x, k) => x.Bytes(k))
-                .List(_refused, (x, r) => x.Bytes(r.ToWire()))
-                .List(_resolvedRoots, (x, k) => x.Bytes(k))
-                .Bytes(Conflict?.Accepted.ToWire() ?? Array.Empty<byte>())
-                .Bytes(Conflict?.Rival.ToWire() ?? Array.Empty<byte>());
-            var body = w.ToArray();
-            var blob = new byte[body.Length + 1];
-            blob[0] = TrustStateFormat;
-            body.CopyTo(blob, 1);
-            return blob;
+            lock (_state)
+            {
+                var format = FitsFormat1() ? TrustStateFormat : TrustStateFormatWithProof;
+                var w = new CanonicalWriter().Tag(DomainTags.TrustState).Bytes(HiveId).Bytes(PinnedRoot).U64(RootRotationSeq);
+                if (format == TrustStateFormat)
+                    w.Bytes(Current?.ToWire() ?? Array.Empty<byte>())
+                        .Bytes(_anchor?.ToWire() ?? Array.Empty<byte>())
+                        .List(_chain, (x, l) => x.Bytes(l.Rotation.ToWire()).Bytes(l.Era?.ToWire() ?? Array.Empty<byte>()));
+                else
+                    w.List(_proof.Path, (x, r) => x.Bytes(r.ToWire()))
+                        .List(_proof.Since.ToList(), (x, kv) => x.Bytes(Convert.FromHexString(kv.Key)).U32((uint)(kv.Value + 1)))
+                        .List(_history, (x, h) => x.U64(h.Seq).Bytes(h.Id))
+                        .List(_chain, (x, l) => x.Bytes(l.Rotation.ToWire()).Bytes(l.Era?.ToWire() ?? Array.Empty<byte>()).List(l.EraProof, (y, r) => y.Bytes(r.ToWire())));
+                w.List(_superseded, (x, k) => x.Bytes(k))
+                    .List(_refused, (x, r) => x.Bytes(r.ToWire()))
+                    .List(_resolvedRoots, (x, k) => x.Bytes(k))
+                    .Bytes(Conflict?.Accepted.ToWire() ?? Array.Empty<byte>())
+                    .Bytes(Conflict?.Rival.ToWire() ?? Array.Empty<byte>());
+                var body = w.ToArray();
+                var blob = new byte[body.Length + 1];
+                blob[0] = format;
+                body.CopyTo(blob, 1);
+                return blob;
+            }
         }
 
         /// <summary>
         /// Restores a verifier from <see cref="ExportTrustState"/> for <paramref name="hiveId"/>. The blob is this device's own
         /// local state (kept with the membership, like the original pin), and it is checked on the way in: every rotation's
         /// signature; the last registry signed by the pinned root re-verified against the pin; the current registry re-verified
-        /// from it (if that fails, the device keeps the anchor and catches up by sync). An unresolved conflict stays unresolved.
+        /// from it through its proof (a blob from before 0.3.17 has no proof: if the current registry does not verify from the pinned
+        /// root's last one, the device keeps that one and catches up by sync). An unresolved conflict stays unresolved.
         /// Throws <see cref="CanonicalFormatException"/> for an unknown format byte, another hive, or a damaged blob: a rotation, a
         /// refused rotation or a conflict contender that does not verify, a chain whose links do not join (each old root is the
         /// previous new root, the first is <paramref name="originalRoot"/> when given, the last new root is the pin).
@@ -499,12 +768,23 @@ namespace SpawnDev.Swarm.Registry
         /// <param name="originalRoot">The hive's original root (pinned at pairing), to check where the chain starts; or null.</param>
         public static async Task<RegistryVerifier> RestoreAsync(IPortableCrypto crypto, byte[] hiveId, byte[] trustState, byte[]? originalRoot = null)
         {
-            if (trustState.Length < 1 || trustState[0] != TrustStateFormat)
+            if (trustState.Length < 1 || trustState[0] is not (TrustStateFormat or TrustStateFormatWithProof))
                 throw new CanonicalFormatException($"Unknown trust state format {(trustState.Length < 1 ? "(empty)" : trustState[0].ToString())}.");
             var r = new CanonicalReader(trustState.AsMemory(1)).ExpectTag(DomainTags.TrustState);
+            var withProof = trustState[0] == TrustStateFormatWithProof;
             var hive = r.Bytes(); var pin = r.Bytes(); var seq = r.U64();
-            var currentWire = r.Bytes(); var anchorWire = r.Bytes();
-            var chain = r.List(x => (Rotation: x.Bytes(), Era: x.Bytes()));
+            byte[] currentWire = Array.Empty<byte>(), anchorWire = Array.Empty<byte>();
+            List<byte[]> path = new();
+            List<(byte[] Key, int Since)> since = new();
+            List<RegistryRef> history = new();
+            if (withProof)
+            {
+                path = r.List(x => x.Bytes());
+                since = r.List(x => (x.Bytes(), (int)Math.Min(x.U32(), int.MaxValue) - 1));
+                history = r.List(x => new RegistryRef(x.U64(), x.Bytes()));
+            }
+            else { currentWire = r.Bytes(); anchorWire = r.Bytes(); }
+            var chain = r.List(x => (Rotation: x.Bytes(), Era: x.Bytes(), EraProof: withProof ? x.List(y => y.Bytes()) : new List<byte[]>()));
             var superseded = r.List(x => x.Bytes());
             var refused = r.List(x => x.Bytes());
             var resolvedRoots = r.List(x => x.Bytes());
@@ -521,13 +801,13 @@ namespace SpawnDev.Swarm.Registry
             }
             var v = new RegistryVerifier(crypto, hiveId, pin) { RootRotationSeq = seq };
             byte[]? previousNew = null;
-            foreach (var (rotationWire, eraWire) in chain)
+            foreach (var (rotationWire, eraWire, eraProof) in chain)
             {
                 var rotation = await Verified(crypto, rotationWire, "A rotation").ConfigureAwait(false);
                 if (previousNew != null && !rotation.OldRoot.AsSpan().SequenceEqual(previousNew))
                     throw new CanonicalFormatException("The trust state's rotation chain does not join up.");
                 previousNew = rotation.NewRoot;
-                v._chain.Add(new ChainLink(rotation, eraWire.Length == 0 ? null : SwarmRegistry.FromWire(eraWire)));
+                v._chain.Add(new ChainLink(rotation, eraWire.Length == 0 ? null : SwarmRegistry.FromWire(eraWire), eraProof.Select(SwarmRegistry.FromWire).ToList()));
             }
             // The chain starts at the original root, or (a device paired after a takeover, AcceptHistoryAsync) passes through it.
             if (originalRoot != null && v._chain.Count > 0 && !v._chain[0].Rotation.OldRoot.AsSpan().SequenceEqual(originalRoot)
@@ -542,25 +822,48 @@ namespace SpawnDev.Swarm.Registry
             v._resolvedRoots.AddRange(resolvedRoots);
 
             // Registries: the anchor against the pin, then the current one from it. Re-verification, not trust in the bytes.
-            if (anchorWire.Length > 0 && await v.AcceptCoreAsync(SwarmRegistry.FromWire(anchorWire)).ConfigureAwait(false) != RegistryDecision.Accepted)
+            if (anchorWire.Length > 0 && await v.EvaluateAndAdoptAsync(SwarmRegistry.FromWire(anchorWire)).ConfigureAwait(false) != RegistryDecision.Accepted)
                 throw new CanonicalFormatException("The trust state's anchor registry is not signed by its pinned root.");
             if (currentWire.Length > 0 && (v.Current == null || !v.Current.ToWire().AsSpan().SequenceEqual(currentWire)))
             {
                 var current = SwarmRegistry.FromWire(currentWire);
-                if (await v.AcceptCoreAsync(current).ConfigureAwait(false) != RegistryDecision.Accepted && v.Current == null
-                    && v._chain.Count > 0 && v._chain[^1].Era is { } era && era.ToWire().AsSpan().SequenceEqual(currentWire))
-                {
-                    // Right after a takeover nothing is signed by the new root yet: the current registry is the era registry that
-                    // authorised it, verified when the rotation was accepted.
-                    v.Current = era;
-                }
+                if (await v.EvaluateAndAdoptAsync(current).ConfigureAwait(false) != RegistryDecision.Accepted && v.Current == null) v.TakeEra(currentWire);
             }
+            for (int i = 0; i < path.Count; i++)
+            {
+                if (await v.EvaluateAndAdoptAsync(SwarmRegistry.FromWire(path[i])).ConfigureAwait(false) == RegistryDecision.Accepted) continue;
+                if (i > 0 || !v.TakeEra(path[i])) throw new CanonicalFormatException("The trust state's registries do not verify from its pinned root.");
+            }
+            // Which registry made each owner one (Since) cannot always be seen from the path alone: an owner removed and added again
+            // is in both. It decides only what this device sends along as proof, never what it accepts.
+            if (since.Count > 0)
+            {
+                var kept = since.Where(x => x.Since >= -1 && x.Since < v._proof.Path.Count).ToDictionary(x => Convert.ToHexString(x.Key), x => x.Since);
+                v._proof = v._proof with { Since = v._proof.Since.ToDictionary(kv => kv.Key, kv => kept.GetValueOrDefault(kv.Key, kv.Value)) };
+            }
+            if (v.Current != null) v._history = history.Count > 0 && history[^1].Is(RegistryRef.Of(v.Current)) ? history : new() { RegistryRef.Of(v.Current) };
             if (conflictAccepted.Length > 0 && conflictRival.Length > 0)
                 v.Conflict = new RotationConflict(await Verified(crypto, conflictAccepted, "A conflict contender").ConfigureAwait(false),
                     await Verified(crypto, conflictRival, "A conflict contender").ConfigureAwait(false));
             return v;
         }
+
+        // Restoring: right after a root rotation nothing is signed by the new root yet, and the current registry is the era registry
+        // that was current then, verified when the rotation was accepted. False when `wire` is not that one.
+        private bool TakeEra(byte[] wire)
+        {
+            if (Current != null || _chain.Count == 0 || _chain[^1].Era is not { } era || !era.ToWire().AsSpan().SequenceEqual(wire)) return false;
+            Current = era;
+            RebaseProof();
+            return true;
+        }
     }
+
+    /// <summary>
+    /// One link of a rotation chain as it travels: the rotation, its era registry (empty when there is none), and the registries that
+    /// prove that one (see <see cref="RegistryVerifier.CurrentProof"/>).
+    /// </summary>
+    internal sealed record RotationLinkWire(byte[] Rotation, byte[] Era, IReadOnlyList<byte[]> EraProof);
 
     /// <summary>
     /// A root rotation. A ROOT ROTATION is signed by the current (old) root and names its successor (v1 wire form, no

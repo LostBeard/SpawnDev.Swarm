@@ -43,15 +43,16 @@ namespace SpawnDev.Swarm.Pairing
             public string Diagnostics { get; internal set; } = "";
 
             /// <inheritdoc/>
+            /// <remarks>The connection goes first: the other side waits for that as the sign that its last message was read.</remarks>
             public async ValueTask DisposeAsync()
             {
+                try { Pc?.Close(); } catch { }
                 if (Client != null)
                 {
                     try { await Client.AnnounceAsync(Room, new AnnounceOptions { Event = "stopped" }); } catch { }
                     try { await Client.DisposeAsync(); } catch { }
                 }
                 try { Handler?.Dispose(); } catch { }
-                try { Pc?.Close(); } catch { }
                 try { Pc?.Dispose(); } catch { }
             }
         }

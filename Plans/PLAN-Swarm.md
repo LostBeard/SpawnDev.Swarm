@@ -151,6 +151,43 @@ After that, the newer registry as today.
 
 **Order:** Swarm (verifier, record v2, handshake v3, trust state), then Hive (`KeepTrustState`, restore, conflict surfacing; SpawnGen's ServerHiveTests on a local prerelease first), then SpawnGen's panel (Lore).
 
+### Registries signed by a co-owner: what proves them (Worf's finding, Seven 2026-12-24; Swarm 0.3.17)
+
+Rule 3 judges a signer by the registry this device holds now. A device that has only the pinned root (one being paired), or that was away
+while an owner was added, does not know a co-owner, so it refused what that co-owner signed: a co-owner could not let a device in.
+
+- The rules stay as they are. The registry travels WITH the ones that make its signer an owner (`RegistryVerifier.CurrentProof`, oldest first,
+  each acceptable to a device that holds the one before it, the first signed by the pinned root). The receiver takes them in order under the
+  same five rules, so nothing is accepted that a device which had been there would have refused.
+- **Length.** The verifier keeps, for every key that may sign, the registry from which on it could without a break. A registry signed by that
+  key needs the path up to there and no more. The root's signature resets it. At most 32; beyond that an owner cannot let a NEW device in
+  until the root signs (`CanIntroduceDevices`), and members that are less far behind still catch up.
+- **Any stopping point works.** A device that holds a registry inside the path skips the older steps (NotNewer). One that holds a registry the
+  path does not contain is either past the signer's step, and knows the signer, or before it, and takes the path.
+- **After a rotation** the proof starts at the registry current then, which members get with the rotation's link (each link carries its era's
+  proof too). A new device pins the new root, so nothing proves a co-owner to it until the new root has signed once.
+- **Limits.** 32 per registry, 64 era-proof registries and 128 KB of them per chain message (newest links first). A bad signature in a
+  proof ends it. A push costs its sender's budget as before.
+- **Trust state** format 2 holds the path and the history (next section). Format 1 is still written for a hive with a single owner.
+
+### Two owners sign while apart (Worf's finding, Seven 2026-12-24; Swarm 0.3.17)
+
+Owners B and C hold N, cannot reach each other, and each signs an N+1. Rule 2 alone says NotNewer on both sides: a split until N+2, and then
+one change is gone without a word.
+
+- **Same number: every device picks the same one**, whichever it saw first (`RegistryVerifier.Replaces`). In this order: the one that takes away
+  the other's signer (a lost device cannot undo its removal by signing the same number); the pinned root's; the one whose signer's key comes
+  first; for one signer, the lower hash. When each removes the other's signer nobody yields, and the root's next signature settles it. A
+  registry once left for another of the same number is never taken back, so three that remove each other in a ring cannot keep a
+  device going round.
+- **A higher number stands against a lower one**, as before. That a registry does not FOLLOW the one held shows in the sender's history:
+  number and hash of the last 32 registries its current one follows, sent in the Rotations frame and in pushes (handshake 5). It is the sender's
+  word: it decides what a person is told, never what is accepted.
+- **Told:** `RegistryForked(Dropped, Kept)`, once for each dropped registry on each device. The owner that signed `Dropped` can make the change
+  again on top of the current one. Nothing is merged by itself: whether "add the phone" still holds after the other owner's change is for a person.
+- **Not solved by the devices:** on C's side a device D is an owner that B's side never heard of, and D signs. A member on B's side with the same number
+  or a higher one refuses it (it cannot tell this from a removed owner coming back) until an owner known to both sides signs.
+
 ## Pairing (enrollment)
 
 The QR code is the out-of-band trust channel, and it has to be scanned physically.
@@ -172,6 +209,11 @@ The QR code is the out-of-band trust channel, and it has to be scanned physicall
 - toward N, N's nonce stays hidden until the attacker has sent its own.
 
 So it gets one guess at a 1-in-a-million match. A token is consumed on first use, whether or not it succeeded.
+
+**The last message (Worf's finding, 2026-12-24; Swarm 0.3.17).** Closing a connection discards what the peer has not received (SCTP ABORT), and an
+empty send buffer says only that the message left. So the side that spoke last does not close first: it waits for the peer, which closes
+once it has read the message, for at most 5 s after the message left the buffer (`RtcSwarmControlChannel.LastMessageWait`). That holds for the
+handshake's Reject too. The new device answers an enrollment it cannot use with a Reject, so both devices show the same outcome.
 
 ## Handshake (every connection, before anything else)
 

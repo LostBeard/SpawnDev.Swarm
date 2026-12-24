@@ -107,9 +107,9 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var myHello = new SwarmHello(SwarmHello.CurrentVersion, s.HiveId, claimedKey, RandomNumberGenerator.GetBytes(32), registrySeq).ToBytes();
             ch.Send(new SwarmFrame(SwarmFrameType.Hello, myHello).ToBytes());
             var theirs = SwarmFrame.Parse(await ch.ReceiveAsync(cts.Token));
-            // Handshake version 3: both sides send their rotation chain after Hello (this peer has none) and read the other's.
+            // Both sides send their rotation chain after Hello and, from version 5, the registries theirs follows (this peer has neither).
             ch.Send(new SwarmFrame(SwarmFrameType.Rotations, new SpawnDev.Swarm.Canonical.CanonicalWriter().Tag(HandshakeTags.Rotations)
-                .List(Array.Empty<byte[]>(), (w, x) => w.Bytes(x)).ToArray()).ToBytes());
+                .List(Array.Empty<byte[]>(), (w, x) => w.Bytes(x)).List(Array.Empty<byte[]>(), (w, x) => w.Bytes(x)).ToArray()).ToBytes());
             var rotations = SwarmFrame.Parse(await ch.ReceiveAsync(cts.Token));
             if (rotations.Type != SwarmFrameType.Rotations) throw new Exception($"scripted peer: expected Rotations, got {rotations.Type}");
             var fps = await ch.GetVerifiedFingerprintsAsync() ?? throw new Exception("scripted peer: no fingerprints");
@@ -295,6 +295,47 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             sw.Stop();
             ExpectFailure(res, HandshakeFailure.Timeout, "A");
             Expect(sw.Elapsed >= TimeSpan.FromSeconds(1.9) && sw.Elapsed < TimeSpan.FromSeconds(10), $"timed out after {sw.Elapsed.TotalSeconds:0.00} s, expected about 2 s");
+        }
+
+        /// <summary>
+        /// The last message on a control channel arrives although its sender closes right behind it (Worf, 2026-12-24): closing a connection
+        /// discards what is still under way, so Close waits until the peer, which has read it, closes. Large here, so that it IS
+        /// still under way at the close. When the peer had the last word Close does not wait, and a peer that never closes holds it
+        /// up for LastMessageWait only.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task ControlChannel_Close_LastMessageArrives()
+        {
+            async Task<double> SecondsUntilClosed(RtcSwarmControlChannel ch)
+            {
+                var sw = Stopwatch.StartNew();
+                Expect(await Task.WhenAny(ch.Closed, Task.Delay(40_000)) == ch.Closed, "the channel never closed");
+                return sw.Elapsed.TotalSeconds;
+            }
+            var last = RandomNumberGenerator.GetBytes(200 * 1024);
+            using (var link = await ConnectAsync())
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+                link.A.Send(last);
+                link.A.Close();
+                byte[] got;
+                try { got = await link.B.ReceiveAsync(cts.Token); }
+                catch (Exception ex) { throw new Exception($"the last message was lost: {ex.Message}"); }
+                Expect(got.AsSpan().SequenceEqual(last), $"the last message arrived changed ({got.Length} bytes)");
+                Expect(!link.A.Closed.IsCompleted, "A closed before B did");
+                link.B.Close(); // read: B has nothing to say, so this closes at once, and that is what A waits for
+                var b = await SecondsUntilClosed(link.B);
+                var a = await SecondsUntilClosed(link.A);
+                Expect(b < 2 && a < 3, $"after B read the last message, B took {b:0.0} s to close and A {a:0.0} s");
+            }
+            using (var link = await ConnectAsync())
+            {
+                link.A.Send(new byte[] { 1 });
+                link.A.Close();
+                var s = await SecondsUntilClosed(link.A);
+                var limit = RtcSwarmControlChannel.LastMessageWait.TotalSeconds;
+                Expect(s > limit - 1 && s < limit + 5, $"with a peer that never closes, A closed after {s:0.0} s, expected about {limit:0} s");
+            }
         }
 
         /// <summary>The proof covers every byte of both Hellos: a changed version or registry seq makes it fail to verify.</summary>
