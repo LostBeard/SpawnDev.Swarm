@@ -1,5 +1,7 @@
 using System.Threading.Channels;
 using SpawnDev.RTC;
+using SpawnDev.Swarm.Transport;
+using ArrayBuffer = SpawnDev.SpawnJS.JSObjects.ArrayBuffer;
 
 namespace SpawnDev.Swarm.Handshake
 {
@@ -39,9 +41,9 @@ namespace SpawnDev.Swarm.Handshake
         private readonly IRTCDataChannel _dc;
         // FullMode.Wait, NOT DropWrite: with DropWrite, TryWrite on a full queue silently drops the item and still returns
         // true, so an overrunning peer would never be detected (caught by Session_Overrun_ClosesOnlyThatPeer, 2026-11-29).
-        private readonly Channel<byte[]> _inbox = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(MaxQueuedMessages) { FullMode = BoundedChannelFullMode.Wait });
+        private readonly Channel<WireFrame> _inbox = Channel.CreateBounded<WireFrame>(new BoundedChannelOptions(MaxQueuedMessages) { FullMode = BoundedChannelFullMode.Wait });
         private readonly object _gate = new();
-        private Action<byte[]>? _forward;
+        private Action<WireFrame>? _forward;
         private readonly TaskCompletionSource _peerClosed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _closing;
@@ -72,11 +74,16 @@ namespace SpawnDev.Swarm.Handshake
         {
             _pc = pc;
             _dc = dc;
-            _dc.OnBinaryMessage += OnMessage;
+            // In the browser the bytes stay in JavaScript until somebody needs them here.
+            if (OperatingSystem.IsBrowser()) _dc.OnArrayBufferMessage += OnBuffer;
+            else _dc.OnBinaryMessage += OnBytes;
             _dc.OnClose += OnClosed;
         }
 
-        private void OnMessage(byte[] message)
+        private void OnBytes(byte[] message) => OnMessage(new WireFrame(message));
+        private void OnBuffer(ArrayBuffer message) => OnMessage(new WireFrame(message));
+
+        private void OnMessage(WireFrame message)
         {
             lock (_gate)
             {
@@ -93,7 +100,9 @@ namespace SpawnDev.Swarm.Handshake
         /// may finish its handshake first and send at once, while this side is still verifying its proof; those messages
         /// wait here and are handed over.
         /// </summary>
-        public void HandOff(Action<byte[]> forward)
+        public void HandOff(Action<byte[]> forward) => HandOffFrames(frame => forward(frame.TakeBytes()));
+
+        internal void HandOffFrames(Action<WireFrame> forward)
         {
             lock (_gate)
             {
@@ -119,7 +128,7 @@ namespace SpawnDev.Swarm.Handshake
         }
 
         /// <inheritdoc/>
-        public ValueTask<byte[]> ReceiveAsync(CancellationToken cancellationToken) => _inbox.Reader.ReadAsync(cancellationToken);
+        public async ValueTask<byte[]> ReceiveAsync(CancellationToken cancellationToken) => (await _inbox.Reader.ReadAsync(cancellationToken)).TakeBytes();
 
         /// <inheritdoc/>
         public Task<RTCDtlsFingerprints?> GetVerifiedFingerprintsAsync() => _pc.GetDtlsFingerprintsAsync();
@@ -172,7 +181,8 @@ namespace SpawnDev.Swarm.Handshake
         /// <inheritdoc/>
         public void Dispose()
         {
-            _dc.OnBinaryMessage -= OnMessage;
+            if (OperatingSystem.IsBrowser()) _dc.OnArrayBufferMessage -= OnBuffer;
+            else _dc.OnBinaryMessage -= OnBytes;
             _dc.OnClose -= OnClosed;
         }
     }

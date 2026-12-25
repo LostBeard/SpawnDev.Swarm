@@ -6,11 +6,11 @@
 		<Nullable>enable</Nullable>
 		<!-- A published app keeps only what it uses of this library. Sets IsTrimmable and turns on the trim and AOT warnings. -->
 		<IsAotCompatible>true</IsAotCompatible>
-		<Version>0.3.17-local.2</Version>
+		<Version>0.3.18-local.1</Version>
 		<PackageId>SpawnDev.Swarm</PackageId>
 		<Authors>LostBeard</Authors>
 		<Description>Membership, identity, authority and transport for a swarm of trusted devices on WebRTC. Browser and desktop .NET.</Description>
-		<PackageReleaseNotes>v0.3.17: pairing no longer loses its last message on a busy device; a co-owner can let a new device in; a restart keeps what a co-owner signed. Full history: CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v0.3.18: in a browser a message can be sent from JavaScript's memory and received there, so a file does not pass through .NET's. Full history: CHANGELOG.md.</PackageReleaseNotes>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Swarm</RepositoryUrl>
 		<!-- 0.1.0 shipped without it (nuget.org: "Readme missing"); packed from the next version on. -->

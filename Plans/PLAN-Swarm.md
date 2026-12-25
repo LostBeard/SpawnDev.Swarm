@@ -221,6 +221,11 @@ empty send buffer says only that the message left. So the side that spoke last d
 once it has read the message, for at most 5 s after the message left the buffer (`RtcSwarmControlChannel.LastMessageWait`). That holds for the
 handshake's Reject too. The new device answers an enrollment it cannot use with a Reject, so both devices show the same outcome.
 
+**Payloads in JavaScript (asked for by Worf, 2026-12-24; Swarm 0.3.18).** In every envelope and every fragment the bytes come last, behind a head of
+fixed length (34 bytes, 14 more in a fragment). So in a browser a frame can stay an `ArrayBuffer`: .NET reads the head, checks it as it does any
+other, and the type (in a fragment the message's type) decides whether the bytes stay in JavaScript (`RegisterInJS`) or are copied (`Register`).
+Sending is the same the other way round. A message needs twice its size in JavaScript for a moment, while its parts are put together.
+
 ## Handshake (every connection, before anything else)
 
 Run on the `swarm-ctl` data channel as soon as it opens, in both directions at once:

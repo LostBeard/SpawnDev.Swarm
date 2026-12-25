@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.18 (unreleased)
+
+Works with 0.3.0 and later. Nothing changes on the wire.
+
+- **In a browser, a payload can stay in JavaScript** (asked for by Worf, for pictures and sounds between a phone and a PC). Until now every message
+  was copied into .NET's memory and back. `SwarmSession.SendAsync(type, Uint8Array, channel)` sends from JavaScript's memory;
+  `SwarmSession.RegisterInJS(type, role, handler)` receives there: the handler gets a `SwarmJSMessage` whose `Payload` is a `Uint8Array`
+  that it owns and disposes. Only the heads of the frames are read in .NET. The other side can use either way, on desktop or in a browser, and
+  can be an older version. On desktop both throw `PlatformNotSupportedException`; use the calls with bytes there.
+  - Send files on `SwarmChannelKind.Bulk`, so that control messages do not wait behind them.
+
 ## 0.3.17 (unreleased)
 
 Works with 0.3.0 and later. The handshake version goes from 4 to 5; an older member gets the messages it knows, so what is new below for

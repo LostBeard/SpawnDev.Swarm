@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using SpawnDev.RTC;
 using SpawnDev.Swarm.Canonical;
 using SpawnDev.Swarm.Registry;
+using Uint8Array = SpawnDev.SpawnJS.JSObjects.Uint8Array;
 
 namespace SpawnDev.Swarm.Transport
 {
@@ -18,6 +19,9 @@ namespace SpawnDev.Swarm.Transport
 
     /// <summary>A received application message.</summary>
     public sealed record SwarmMessage(ushort Type, byte[] MsgId, ulong Seq, SwarmChannelKind Channel, byte[] Payload);
+
+    /// <summary>A received application message whose payload has stayed in JavaScript. The handler owns <paramref name="Payload"/> and disposes it.</summary>
+    public sealed record SwarmJSMessage(ushort Type, byte[] MsgId, ulong Seq, SwarmChannelKind Channel, Uint8Array Payload);
 
     /// <summary>Why a session closed.</summary>
     public enum SwarmCloseReason
@@ -77,7 +81,7 @@ namespace SpawnDev.Swarm.Transport
     /// the moment the peer is revoked.</item>
     /// <item>Payloads larger than <see cref="MaxFragmentBytes"/> are fragmented; a reassembled message larger than
     /// <see cref="MaxMessageBytes"/> closes the session.</item>
-    /// <item><see cref="SendAsync"/> waits while the channel's buffered amount is above <see cref="HighWaterBytes"/>, so the
+    /// <item><c>SendAsync</c> waits while the channel's buffered amount is above <see cref="HighWaterBytes"/>, so the
     /// sender is slowed to the network's pace.</item>
     /// <item>Credit flow control, per channel and counted in wire frames (fragments count): a sender may have at most the
     /// receiver's <see cref="ReceiveWindowFrames"/> frames outstanding. Each side starts with <see cref="InitialCreditFrames"/>
@@ -160,7 +164,7 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>The largest reassembled message accepted.</summary>
         public int MaxMessageBytes { get; init; } = 64 * 1024 * 1024;
 
-        /// <summary>Above this buffered amount, <see cref="SendAsync"/> waits for the channel to drain.</summary>
+        /// <summary>Above this buffered amount, <c>SendAsync</c> waits for the channel to drain.</summary>
         public long HighWaterBytes { get; init; } = 1024 * 1024;
 
         /// <summary>
@@ -192,11 +196,16 @@ namespace SpawnDev.Swarm.Transport
         private readonly ulong[] _sendSeq = new ulong[2];
         private readonly ulong[] _recvSeq = new ulong[2];
         private readonly SemaphoreSlim[] _sendLocks = { new(1, 1), new(1, 1) };
-        private readonly Dictionary<ushort, (SwarmRole MinRole, Func<SwarmMessage, Task> Handler)> _handlers = new();
+        private readonly Dictionary<ushort, (SwarmRole MinRole, Func<SwarmMessage, Task>? Handler, Func<SwarmJSMessage, Task>? InJS)> _handlers = new();
+        private bool _anyInJS;
+        // An envelope: type (2), length and MsgId (4 + 16), Seq (8), length of the payload (4), payload. In a fragment the payload is: type of the
+        // message (2), index (4), count (4), length of the part (4), part. The bytes themselves always come last, so they can stay in JavaScript.
+        private const int EnvelopeHead = 34;
+        private const int FragmentHead = 14;
         private readonly RegistryVerifier _verifier;
         // One bounded queue, one message being put together and one dispatch loop PER CHANNEL: a slow bulk handler (a consumer that
         // applies backpressure by handling frames synchronously) never holds up a control message such as a Cancel.
-        private readonly Channel<byte[]>[] _inboxes = new Channel<byte[]>[2];
+        private readonly Channel<WireFrame>[] _inboxes = new Channel<WireFrame>[2];
         // One per channel: a sender finishes a message, or gives it up (its caller cancelled), before it starts the next one on that channel. So
         // whatever comes next with another MsgId means that the rest will not come, and the parts kept for it can go.
         private readonly Reassembly?[] _reassembly = new Reassembly?[2];
@@ -213,7 +222,7 @@ namespace SpawnDev.Swarm.Transport
         private readonly TaskCompletionSource<SwarmCloseReason> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Task? _pump;
 
-        private sealed class Reassembly { public required string Key; public required ushort Type; public required uint Count; public uint Next; public MemoryStream Data = new(); public long Length => Data.Length; }
+        private sealed class Reassembly { public required string Key; public required ushort Type; public required uint Count; public uint Next; public long Length; public MemoryStream? Data; public List<Uint8Array>? Parts; }
 
         /// <summary>The authenticated peer's device key.</summary>
         public byte[] PeerDevicePublicKey { get; }
@@ -284,6 +293,19 @@ namespace SpawnDev.Swarm.Transport
             RegisterCore(type, minimumRole, handler);
         }
 
+        /// <summary>
+        /// Browser only: like <see cref="Register"/>, for messages whose payload stays in JavaScript, such as a picture or a sound. The peer may
+        /// send it from desktop or browser, with any of the <c>SendAsync</c> calls. The handler owns the payload and disposes it.
+        /// </summary>
+        /// <exception cref="PlatformNotSupportedException">On desktop, where there is no JavaScript: use <see cref="Register"/>.</exception>
+        public void RegisterInJS(ushort type, SwarmRole minimumRole, Func<SwarmJSMessage, Task> handler)
+        {
+            if (type < FirstApplicationType) throw new ArgumentOutOfRangeException(nameof(type), $"Types below {FirstApplicationType} are reserved for the session and Swarm's services.");
+            if (!OperatingSystem.IsBrowser()) throw new PlatformNotSupportedException("RegisterInJS needs a browser; use Register on desktop.");
+            RegisterCore(type, minimumRole, null, handler);
+            _anyInJS = true;
+        }
+
         // Swarm's own services (types 16 to 255). The minimum role comes from the one table, SwarmServiceTypes.MinimumRole:
         // a service type without a row cannot be registered.
         internal void RegisterService(ushort type, Func<SwarmMessage, Task> handler)
@@ -316,11 +338,11 @@ namespace SpawnDev.Swarm.Transport
         /// <summary>Messages dropped because their type was unregistered inside a reserved range.</summary>
         public long IgnoredMessages => Interlocked.Read(ref _ignored);
 
-        private void RegisterCore(ushort type, SwarmRole minimumRole, Func<SwarmMessage, Task> handler)
+        private void RegisterCore(ushort type, SwarmRole minimumRole, Func<SwarmMessage, Task>? handler, Func<SwarmJSMessage, Task>? inJS = null)
         {
             if (_pump != null) throw new InvalidOperationException("Register every handler before Start.");
             if (_handlers.ContainsKey(type)) throw new InvalidOperationException($"Type {type} already has a handler.");
-            _handlers[type] = (minimumRole, handler);
+            _handlers[type] = (minimumRole, handler, inJS);
         }
 
         /// <summary>
@@ -333,10 +355,10 @@ namespace SpawnDev.Swarm.Transport
             if (ReceiveWindowFrames < InitialCreditFrames) throw new InvalidOperationException($"ReceiveWindowFrames must be at least {InitialCreditFrames}.");
             // The queue holds exactly one window (created here, after init properties are set). FullMode.Wait so TryWrite
             // returns false when full (DropWrite would drop silently and return true).
-            for (int i = 0; i < 2; i++) _inboxes[i] = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(ReceiveWindowFrames) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
+            for (int i = 0; i < 2; i++) _inboxes[i] = Channel.CreateBounded<WireFrame>(new BoundedChannelOptions(ReceiveWindowFrames) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
             foreach (var ch in _channels) ch.BufferedAmountLowThreshold = HighWaterBytes / 2;
-            _controlWrapper.HandOff(m => Enqueue(SwarmChannelKind.Control, m));
-            _bulkWrapper.HandOff(m => Enqueue(SwarmChannelKind.Bulk, m));
+            _controlWrapper.HandOffFrames(m => Enqueue(SwarmChannelKind.Control, m));
+            _bulkWrapper.HandOffFrames(m => Enqueue(SwarmChannelKind.Bulk, m));
             Volatile.Write(ref _lastHeard, TimeProvider.GetTimestamp());
             _pump = Task.WhenAll(Observed(Task.Run(() => PumpAsync(SwarmChannelKind.Control)), "the control channel's receive pump"),
                 Observed(Task.Run(() => PumpAsync(SwarmChannelKind.Bulk)), "the bulk channel's receive pump"));
@@ -369,41 +391,63 @@ namespace SpawnDev.Swarm.Transport
         public Task SendAsync(ushort type, ReadOnlyMemory<byte> payload, SwarmChannelKind channel = SwarmChannelKind.Control, CancellationToken cancellationToken = default)
         {
             if (type < FirstApplicationType) throw new ArgumentOutOfRangeException(nameof(type), $"Types below {FirstApplicationType} are reserved for the session and Swarm's services.");
-            return SendCoreAsync(type, payload, channel, cancellationToken);
+            return SendCoreAsync(type, payload, null, channel, cancellationToken);
+        }
+
+        /// <summary>
+        /// Browser only: sends bytes that are in JavaScript, without taking them into .NET's memory. The array stays the caller's and is not
+        /// changed; a view is sent as the bytes it covers. Do not change it before the task ends. The peer cannot tell the two ways apart.
+        /// </summary>
+        /// <exception cref="PlatformNotSupportedException">On desktop, where there is no JavaScript.</exception>
+        public Task SendAsync(ushort type, Uint8Array payload, SwarmChannelKind channel = SwarmChannelKind.Control, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(payload);
+            if (type < FirstApplicationType) throw new ArgumentOutOfRangeException(nameof(type), $"Types below {FirstApplicationType} are reserved for the session and Swarm's services.");
+            if (!OperatingSystem.IsBrowser()) throw new PlatformNotSupportedException("A Uint8Array needs a browser; send bytes on desktop.");
+            return SendCoreAsync(type, default, payload, channel, cancellationToken);
         }
 
         // Swarm's own services (types 16 to 255).
         internal Task SendServiceAsync(ushort type, ReadOnlyMemory<byte> payload, SwarmChannelKind channel, CancellationToken cancellationToken = default)
         {
             if (type < 16 || type >= FirstApplicationType) throw new ArgumentOutOfRangeException(nameof(type));
-            return SendCoreAsync(type, payload, channel, cancellationToken);
+            return SendCoreAsync(type, payload, null, channel, cancellationToken);
         }
 
-        private async Task SendCoreAsync(ushort type, ReadOnlyMemory<byte> payload, SwarmChannelKind channel, CancellationToken cancellationToken)
+        // The payload is in one place or the other: inJS, or payload when that is null.
+        private async Task SendCoreAsync(ushort type, ReadOnlyMemory<byte> payload, Uint8Array? inJS, SwarmChannelKind channel, CancellationToken cancellationToken)
         {
             var lk = _sendLocks[(int)channel];
             await lk.WaitAsync(cancellationToken);
             try
             {
                 var msgId = RandomNumberGenerator.GetBytes(16);
-                if (payload.Length + 64 <= MaxFragmentBytes)
+                var length = inJS == null ? payload.Length : checked((int)inJS.Length);
+                if (length + 64 <= MaxFragmentBytes)
                 {
-                    await SendEnvelopeAsync(channel, type, msgId, payload, cancellationToken);
+                    await SendEnvelopeAsync(channel, type, msgId, payload, inJS, cancellationToken);
                     return;
                 }
                 var chunk = MaxFragmentBytes - 128;
-                var count = (uint)((payload.Length + chunk - 1) / chunk);
+                var count = (uint)((length + chunk - 1) / chunk);
                 for (uint i = 0; i < count; i++)
                 {
-                    var part = payload.Slice((int)(i * chunk), (int)Math.Min(chunk, payload.Length - i * chunk));
-                    var body = new CanonicalWriter().U16(type).U32(i).U32(count).Bytes(part.Span).ToArray();
-                    await SendEnvelopeAsync(channel, TypeFragment, msgId, body, cancellationToken);
+                    var (start, size) = ((int)(i * chunk), (int)Math.Min(chunk, length - i * chunk));
+                    var head = new CanonicalWriter().U16(type).U32(i).U32(count);
+                    if (inJS == null)
+                    {
+                        await SendEnvelopeAsync(channel, TypeFragment, msgId, head.Bytes(payload.Span.Slice(start, size)).ToArray(), null, cancellationToken);
+                        continue;
+                    }
+                    using var part = inJS.SubArray(start, start + size);
+                    await SendEnvelopeAsync(channel, TypeFragment, msgId, head.U32((uint)size).ToArray(), part, cancellationToken);
                 }
             }
             finally { lk.Release(); }
         }
 
-        private async Task SendEnvelopeAsync(SwarmChannelKind channel, ushort type, byte[] msgId, ReadOnlyMemory<byte> payload, CancellationToken ct)
+        // The envelope's payload is payload, followed by the bytes in JavaScript when there are any.
+        private async Task SendEnvelopeAsync(SwarmChannelKind channel, ushort type, byte[] msgId, ReadOnlyMemory<byte> payload, Uint8Array? inJS, CancellationToken ct)
         {
             ThrowIfStopped();
             var dc = _channels[(int)channel];
@@ -436,9 +480,20 @@ namespace SpawnDev.Swarm.Transport
             {
                 ThrowIfStopped();
                 var seq = ++_sendSeq[ch];
-                var bytes = new CanonicalWriter().U16(type).Bytes(msgId).U64(seq).Bytes(payload.Span).ToArray();
                 if (dc.ReadyState != "open") throw new InvalidOperationException($"The data channel is {dc.ReadyState}.");
-                try { dc.Send(bytes); }
+                try
+                {
+                    if (inJS == null) dc.Send(new CanonicalWriter().U16(type).Bytes(msgId).U64(seq).Bytes(payload.Span).ToArray());
+                    else
+                    {
+                        var rest = (int)inJS.Length;
+                        byte[] head = [.. new CanonicalWriter().U16(type).Bytes(msgId).U64(seq).U32((uint)(payload.Length + rest)).ToArray(), .. payload.Span];
+                        using var frame = new Uint8Array(head.Length + rest);
+                        frame.Set(head);
+                        frame.Set(inJS, head.Length);
+                        dc.Send(frame);
+                    }
+                }
                 catch (Exception ex) when (ex is not InvalidOperationException) { throw new InvalidOperationException($"Send failed: {ex.Message}", ex); }
                 Interlocked.Decrement(ref _sendCredit[ch]);
             }
@@ -517,10 +572,32 @@ namespace SpawnDev.Swarm.Transport
             }
         }
 
-        private void Enqueue(SwarmChannelKind channel, byte[] message)
+        private void Enqueue(SwarmChannelKind channel, WireFrame frame)
         {
             // Any frame at all is a sign of life (heavy bulk traffic or a slow handler never trips the silence check).
             Volatile.Write(ref _lastHeard, TimeProvider.GetTimestamp());
+            if (!StaysInJS(frame))
+            {
+                var message = frame.TakeBytes();
+                if (HandleAtOnce(channel, message)) return;
+                frame = new WireFrame(message);
+            }
+            // A full queue means the peer sent past its credit.
+            if (!_inboxes[(int)channel].Writer.TryWrite(frame)) { frame.Dispose(); Close(SwarmCloseReason.Overrun); }
+        }
+
+        // The type of a message, or of the message that a fragment is a part of, decides where its bytes go.
+        private bool StaysInJS(WireFrame frame)
+        {
+            if (!_anyInJS || !frame.InJS) return false;
+            var head = frame.Head(EnvelopeHead + FragmentHead);
+            var at = head.Length >= 2 && BinaryPrimitives.ReadUInt16LittleEndian(head) == TypeFragment ? EnvelopeHead : 0;
+            return head.Length >= at + 2 && _handlers.TryGetValue(BinaryPrimitives.ReadUInt16LittleEndian(head.AsSpan(at)), out var h) && h.InJS != null;
+        }
+
+        // Heartbeats, goodbyes and credit do not wait in the queue. True when the frame was one of them.
+        private bool HandleAtOnce(SwarmChannelKind channel, byte[] message)
+        {
             if (message.Length >= 2 && BinaryPrimitives.ReadUInt16LittleEndian(message) == TypePing)
             {
                 try
@@ -535,7 +612,7 @@ namespace SpawnDev.Swarm.Transport
                     try { HeartbeatReceived?.Invoke(); } catch { }
                 }
                 catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); }
-                return;
+                return true;
             }
             if (message.Length >= 2 && BinaryPrimitives.ReadUInt16LittleEndian(message) == TypeClose)
             {
@@ -547,12 +624,12 @@ namespace SpawnDev.Swarm.Transport
                     var b = new CanonicalReader(body, maxLength: 8); why = b.U16(); b.End();
                     if (id.Length != 16 || seq != 0) throw new CanonicalFormatException("Bad close frame.");
                 }
-                catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); return; }
+                catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); return true; }
                 _peerSaidGoodbye.TrySetResult();
-                if (_closed.Task.IsCompleted) return; // both sides closed: this one keeps its own reason
+                if (_closed.Task.IsCompleted) return true; // both sides closed: this one keeps its own reason
                 CloseDetail = $"peer closed: {(Enum.IsDefined(typeof(SwarmCloseReason), (int)why) ? ((SwarmCloseReason)why).ToString() : why.ToString())}";
                 Close(SwarmCloseReason.RemoteClosed);
-                return;
+                return true;
             }
             if (message.Length >= 2 && BinaryPrimitives.ReadUInt16LittleEndian(message) == TypeCredit)
             {
@@ -564,23 +641,30 @@ namespace SpawnDev.Swarm.Transport
                     var b = new CanonicalReader(body, maxLength: 8); grant = b.U32(); b.End();
                     if (id.Length != 16 || seq != 0 || grant == 0) throw new CanonicalFormatException("Bad credit frame.");
                 }
-                catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); return; }
+                catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); return true; }
                 var ch = (int)channel;
-                if (Interlocked.Add(ref _sendCredit[ch], grant) > MaxCredit) { Close(SwarmCloseReason.Malformed); return; }
+                if (Interlocked.Add(ref _sendCredit[ch], grant) > MaxCredit) { Close(SwarmCloseReason.Malformed); return true; }
                 Interlocked.Exchange(ref _creditSignal[ch], new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
-                return;
+                return true;
             }
-            // A full queue means the peer sent past its credit.
-            if (!_inboxes[(int)channel].Writer.TryWrite(message)) Close(SwarmCloseReason.Overrun);
+            return false;
         }
 
         private async Task PumpAsync(SwarmChannelKind channel)
         {
             try
             {
-                await foreach (var raw in _inboxes[(int)channel].Reader.ReadAllAsync())
+                await foreach (var frame in _inboxes[(int)channel].Reader.ReadAllAsync())
                 {
+                    using var _ = frame;
                     if (_closed.Task.IsCompleted) return;
+                    if (frame.InJS)
+                    {
+                        if (!await HandleInJSAsync(channel, frame)) return;
+                        ReturnCredit(channel);
+                        continue;
+                    }
+                    var raw = frame.TakeBytes();
                     ushort type; byte[] msgId; ulong seq; byte[] payload;
                     try
                     {
@@ -591,8 +675,7 @@ namespace SpawnDev.Swarm.Transport
                     catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); return; }
 
                     // Seq strictly increasing per channel: a duplicate, a replay or a reordered message closes the session.
-                    if (seq <= _recvSeq[(int)channel]) { Close(SwarmCloseReason.SeqViolation); return; }
-                    _recvSeq[(int)channel] = seq;
+                    if (!TakeSeq(channel, seq)) return;
 
                     if (type == TypeFragment)
                     {
@@ -600,7 +683,7 @@ namespace SpawnDev.Swarm.Transport
                         if (complete == null) { ReturnCredit(channel); continue; }
                         type = realType; payload = complete;
                     }
-                    else _reassembly[(int)channel] = null;
+                    else GiveUp(channel);
 
                     if (!await DispatchAsync(new SwarmMessage(type, msgId, seq, channel, payload))) return;
                     // The handler has returned: only now does this frame's credit go back to the sender.
@@ -608,6 +691,56 @@ namespace SpawnDev.Swarm.Transport
                 }
             }
             catch (ChannelClosedException) { }
+            finally
+            {
+                // What the close left behind in JavaScript.
+                while (_inboxes[(int)channel].Reader.TryRead(out var left)) left.Dispose();
+                GiveUp(channel);
+            }
+        }
+
+        private bool TakeSeq(SwarmChannelKind channel, ulong seq)
+        {
+            if (seq <= _recvSeq[(int)channel]) { Close(SwarmCloseReason.SeqViolation); return false; }
+            _recvSeq[(int)channel] = seq;
+            return true;
+        }
+
+        // A frame whose payload stays in JavaScript: only its head is read here, and checked as strictly as the others are.
+        private async Task<bool> HandleInJSAsync(SwarmChannelKind channel, WireFrame frame)
+        {
+            ushort type, inner = 0; byte[] msgId; ulong seq; uint index = 0, count = 0;
+            var rest = frame.Length - EnvelopeHead;
+            try
+            {
+                var r = new CanonicalReader(frame.Head(EnvelopeHead + FragmentHead), maxLength: MaxFragmentBytes);
+                type = r.U16(); msgId = r.Bytes(); seq = r.U64();
+                if (msgId.Length != 16 || r.U32() != rest || rest > MaxFragmentBytes) throw new CanonicalFormatException("Bad envelope.");
+                if (type == TypeFragment)
+                {
+                    inner = r.U16(); index = r.U32(); count = r.U32(); rest -= FragmentHead;
+                    if (r.U32() != rest) throw new CanonicalFormatException("Bad fragment.");
+                }
+            }
+            catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); return false; }
+            if (!TakeSeq(channel, seq)) return false;
+
+            Uint8Array payload;
+            using (var bytes = frame.View(frame.Length - rest))
+            {
+                if (type != TypeFragment) { GiveUp(channel); payload = bytes.Slice(); }
+                else
+                {
+                    if (NextPart(channel, msgId, inner, index, count, rest) is not { } asm) return false;
+                    (asm.Parts ??= new()).Add(bytes.SubArray());
+                    if (asm.Next < asm.Count) return true;
+                    type = asm.Type;
+                    payload = new Uint8Array(asm.Length);
+                    long at = 0;
+                    foreach (var part in asm.Parts) using (part) { payload.Set(part, at); at += part.Length; }
+                }
+            }
+            return await DispatchAsync(new SwarmMessage(type, msgId, seq, channel, Array.Empty<byte>()), payload);
         }
 
         private bool TryReassemble(SwarmChannelKind channel, byte[] msgId, byte[] body, out byte[]? complete, out ushort type)
@@ -617,26 +750,49 @@ namespace SpawnDev.Swarm.Transport
             try { var r = new CanonicalReader(body, maxLength: MaxFragmentBytes); innerType = r.U16(); index = r.U32(); count = r.U32(); part = r.Bytes(); r.End(); }
             catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); return false; }
 
-            var key = Convert.ToHexString(msgId);
-            var asm = _reassembly[(int)channel];
-            if (asm?.Key != key)
-            {
-                if (index != 0 || count < 2 || (long)count * (MaxFragmentBytes - 128) > (long)MaxMessageBytes + MaxFragmentBytes) { Close(SwarmCloseReason.Malformed); return false; }
-                _reassembly[(int)channel] = asm = new Reassembly { Key = key, Type = innerType, Count = count };
-            }
-            // Fragments of one message arrive in order on one ordered channel; anything else is malformed.
-            if (index != asm!.Next || count != asm.Count || innerType != asm.Type) { Close(SwarmCloseReason.Malformed); return false; }
-            if (asm.Data.Length + part.Length > MaxMessageBytes) { Close(SwarmCloseReason.Overrun); return false; }
-            asm.Data.Write(part);
-            asm.Next++;
+            if (NextPart(channel, msgId, innerType, index, count, part.Length) is not { } asm) return false;
+            (asm.Data ??= new()).Write(part);
             if (asm.Next < asm.Count) return true;
-            _reassembly[(int)channel] = null;
             complete = asm.Data.ToArray();
             type = asm.Type;
             return true;
         }
 
-        private async Task<bool> DispatchAsync(SwarmMessage message)
+        // The message being put together, if any, will not be finished.
+        private void GiveUp(SwarmChannelKind channel)
+        {
+            _reassembly[(int)channel]?.Parts?.ForEach(part => part.Dispose());
+            _reassembly[(int)channel] = null;
+        }
+
+        // The message that this fragment is the next part of, already counted; null when it is not (the session is closed then).
+        private Reassembly? NextPart(SwarmChannelKind channel, byte[] msgId, ushort innerType, uint index, uint count, int length)
+        {
+            var key = Convert.ToHexString(msgId);
+            var asm = _reassembly[(int)channel];
+            if (asm?.Key != key)
+            {
+                if (index != 0 || count < 2 || (long)count * (MaxFragmentBytes - 128) > (long)MaxMessageBytes + MaxFragmentBytes) { Close(SwarmCloseReason.Malformed); return null; }
+                GiveUp(channel);
+                _reassembly[(int)channel] = asm = new Reassembly { Key = key, Type = innerType, Count = count };
+            }
+            // Fragments of one message arrive in order on one ordered channel; anything else is malformed.
+            if (index != asm!.Next || count != asm.Count || innerType != asm.Type) { Close(SwarmCloseReason.Malformed); return null; }
+            if (asm.Length + length > MaxMessageBytes) { Close(SwarmCloseReason.Overrun); return null; }
+            asm.Length += length;
+            if (++asm.Next == asm.Count) _reassembly[(int)channel] = null; // complete: the parts are the caller's
+            return asm;
+        }
+
+        // inJS: the payload, for a type registered with RegisterInJS. It is the handler's from its call on.
+        private async Task<bool> DispatchAsync(SwarmMessage message, Uint8Array? inJS = null)
+        {
+            var given = false;
+            try { return await DispatchAsync(message, () => { given = true; return inJS!; }); }
+            finally { if (!given) inJS?.Dispose(); }
+        }
+
+        private async Task<bool> DispatchAsync(SwarmMessage message, Func<Uint8Array> takeInJS)
         {
             // The role is re-read from the CURRENT verified registry for every message.
             var reg = _verifier.Current;
@@ -651,7 +807,7 @@ namespace SpawnDev.Swarm.Transport
             }
             if (reg == null || !reg.HasRole(PeerDevicePublicKey, SwarmRole.Worker)) { Close(SwarmCloseReason.Revoked); return false; }
             if (!reg.HasRole(PeerDevicePublicKey, h.MinRole)) { Close(SwarmCloseReason.Unauthorized); return false; }
-            try { await h.Handler(message); }
+            try { await (h.InJS != null ? h.InJS(new SwarmJSMessage(message.Type, message.MsgId, message.Seq, message.Channel, takeInJS())) : h.Handler!(message)); }
             catch (Exception ex)
             {
                 // Never a silent stop: an exception that ended this loop would leave the session open but deaf (Data, 2026-11-29).
