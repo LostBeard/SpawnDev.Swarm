@@ -59,6 +59,7 @@ namespace SpawnDev.Swarm.Transport
             _verifier.Accepted += OnAdopted;
             _verifier.RootRotated += OnRotated;
             _verifier.RotationConflicted += OnConflict;
+            _verifier.HistoryLearned += OnHistoryLearned;
         }
 
         /// <summary>
@@ -100,6 +101,9 @@ namespace SpawnDev.Swarm.Transport
 
         private void OnRotated(RootRotation rotation) => PushToAll(null);
 
+        // The same registry, and more of what it follows. Older peers have no use for it.
+        private void OnHistoryLearned() => PushToAll(null, RegistryExchange.ProofVersion);
+
         // A newly raised fork: forward the rival once (this event fires once per conflict), so members that only talk to this one
         // learn of it too. Each receiver judges the rival in its own context.
         private void OnConflict(RotationConflict conflict)
@@ -109,12 +113,13 @@ namespace SpawnDev.Swarm.Transport
         }
 
         // Everything this device trusts, or only one link of the chain with the current registry, to every session.
-        private void PushToAll(RegistryVerifier.ChainLink? only)
+        private void PushToAll(RegistryVerifier.ChainLink? only, ushort minimumVersion = MinimumPeerVersion)
         {
             // One encoding for each form in use, not one for each session.
             var forms = new Dictionary<bool, byte[]>();
             foreach (var s in Open())
             {
+                if (s.PeerVersion < minimumVersion) continue;
                 var withProof = s.PeerVersion >= RegistryExchange.ProofVersion;
                 if (!forms.TryGetValue(withProof, out var payload)) forms[withProof] = payload = RegistryExchange.Push(_verifier, s.PeerVersion, only);
                 _ = SendAsync(s, payload);
@@ -152,15 +157,16 @@ namespace SpawnDev.Swarm.Transport
             // unauthorised signer is only budgeted: a peer on another takeover branch can legitimately send one.)
             if (badSignature) { from.Close(); return; }
             var after = Snapshot();
-            if (ReferenceEquals(after.Current, before.Current) && after.Chain == before.Chain && after.Conflicted == before.Conflicted) Charge(from);
+            if (ReferenceEquals(after.Current, before.Current) && after.Chain == before.Chain && after.Conflicted == before.Conflicted && after.History == before.History) Charge(from);
             // Adoption raises Accepted / RootRotated (and a new fork RotationConflicted), which pushes on: the flood is driven by
             // adoption only, so a push that changes nothing goes no further.
         }
 
-        private (SwarmRegistry? Current, int Chain, bool Conflicted) Snapshot() => (_verifier.Current, _verifier.RotationChain.Count, _verifier.IsConflicted);
+        private (SwarmRegistry? Current, int Chain, bool Conflicted, (int, int) History) Snapshot() => (_verifier.Current, _verifier.RotationChain.Count, _verifier.IsConflicted, _verifier.HistoryState);
 
         // Cheap, before any signature check: could this push change anything here? A newer registry, another one with the same number (two
-        // owners signed at once), or a rotation link this device does not hold. Pushes that cannot are budgeted per peer.
+        // owners signed at once), more of what the current one follows, or a rotation link this device does not hold. Pushes that cannot are
+        // budgeted per peer.
         private bool MayAdopt(RegistryExchange.SyncMessage push)
         {
             if (push.Registry.Length > 0)
@@ -171,6 +177,7 @@ namespace SpawnDev.Swarm.Transport
                     if (_verifier.Current is not { } mineNow || theirs.Seq > mineNow.Seq || theirs.Seq == mineNow.Seq && !RegistryRef.Of(theirs).Is(RegistryRef.Of(mineNow))) return true;
                 }
                 catch (CanonicalFormatException) { return false; }
+                if (push.History != null && _verifier.CanLearnFrom(push.History)) return true;
             }
             var mine = _verifier.RotationChain;
             foreach (var link in push.Links)
@@ -208,6 +215,7 @@ namespace SpawnDev.Swarm.Transport
             _verifier.Accepted -= OnAdopted;
             _verifier.RootRotated -= OnRotated;
             _verifier.RotationConflicted -= OnConflict;
+            _verifier.HistoryLearned -= OnHistoryLearned;
         }
     }
 }

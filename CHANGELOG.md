@@ -10,6 +10,15 @@ Works with 0.3.0 and later. Nothing changes on the wire.
   that it owns and disposes. Only the heads of the frames are read in .NET. The other side can use either way, on desktop or in a browser, and
   can be an older version. On desktop both throw `PlatformNotSupportedException`; use the calls with bytes there.
   - Send files on `SwarmChannelKind.Bulk`, so that control messages do not wait behind them.
+- **An owner whose change was dropped is told so whichever device it meets first** (found by Worf with five devices in BrainSpawn). Two owners changed
+  the hive while apart, and one of them let a new device in. That device knows only the registry it was let in with; an owner that met it first took
+  that one and never heard that its own change was gone: a device it had removed was a member again without a word. Now a device keeps
+  in mind what it does not know, also across a restart, and `RegistryForked` is raised as soon as another device can say.
+  - So `RegistryForked` can come later than `Accepted`, and after a restart.
+  - Devices remember the last 32 registries. For a device that was away for longer, `RegistryForked` is raised when something its own registry said
+    is no longer so, with `LastCommonSeq` null.
+  - A device no longer passes its own dropped registry on as one that the current registry follows.
+  - While something is unsettled the trust state has format 3 (`TrustStateFormatUnsettled`), which an older version refuses to restore.
 
 ## 0.3.17 (unreleased)
 

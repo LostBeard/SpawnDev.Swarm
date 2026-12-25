@@ -111,7 +111,13 @@ namespace SpawnDev.Swarm.Registry
         private ProofState _proof;
         // The last registries Current follows from, oldest first and ending in it, as far as this device knows. It travels with the registry,
         // so a device that holds one of the same number that is NOT among them knows its own was dropped (RegistryForked).
+        // Only what is known: a registry that merely was current here before is not in it (see _unsettled).
         private List<RegistryRef> _history = new();
+        // Registries that were current here until one came of which it was not known whether it follows them: a device that was let in
+        // meanwhile knows only the registry it was let in with (Worf, 2026-12-25: an owner that met such a device first was never told
+        // that its own change was gone). Settled by the first device that remembers more.
+        private readonly List<Unsettled> _unsettled = new();
+        private const int MaxUnsettled = 8;
         // Registries with Current's number that lost against it here: each is judged and reported once.
         private readonly List<byte[]> _rivals = new();
         private const int MaxRivals = 32;
@@ -126,6 +132,14 @@ namespace SpawnDev.Swarm.Registry
 
         /// <summary>An accepted rotation, the registry current when it was accepted, and what proves that registry (as <see cref="CurrentProof"/>).</summary>
         internal sealed record ChainLink(RootRotation Rotation, SwarmRegistry? Era, IReadOnlyList<SwarmRegistry> EraProof);
+
+        /// <param name="Registry">The registry that was current here.</param>
+        /// <param name="History">What was known then of the line it is on.</param>
+        /// <param name="Confirmed">
+        /// A device said that the current registry follows it, and yet something it says is not so any more. That can be on purpose, or be what a
+        /// device says that was removed by it: nobody signs a history. So another device's word against it still counts.
+        /// </param>
+        private sealed record Unsettled(SwarmRegistry Registry, IReadOnlyList<RegistryRef> History, bool Confirmed);
 
         /// <summary>
         /// <para><paramref name="Path"/>: registries, oldest first, ending in the current one. Each is acceptable to a device that holds
@@ -258,13 +272,21 @@ namespace SpawnDev.Swarm.Registry
 
         /// <summary>
         /// Raised when this device learns that two owners changed the hive while apart and that one change was dropped: once for each
-        /// registry dropped (not for one whose signer the kept registry removes, on a device that had the kept one first). When
+        /// registry dropped (not for one whose signer the kept registry removes, on a device that had the kept one first). That can be later than
+        /// <see cref="Accepted"/>, also after a restart: a device that was let in meanwhile hands on the newest registry and cannot say what
+        /// it follows, so this device learns it from the next one that can. When
         /// <see cref="RegistryFork.WasCurrent"/> is true, what this device's owner signed above <see cref="RegistryFork.LastCommonSeq"/> is no longer in
         /// force: its app makes those changes again, or asks its person. Of two registries with the same number every device keeps the same one: the one that takes
         /// away the other's signer; else the pinned root's; else the one whose signer's key comes first. A registry with a higher number
         /// stands against one with a lower. Same rules as <see cref="Accepted"/>, and raised after it.
         /// </summary>
         public event Action<RegistryFork>? RegistryForked;
+
+        /// <summary>
+        /// Raised when this device learned from another what lies before its current registry, which did not change. <see cref="Transport.SwarmRegistrySync"/>
+        /// passes it on: a device that talks only to this one may be waiting for it.
+        /// </summary>
+        internal event Action? HistoryLearned;
 
         /// <summary>Raised after a rotation re-pins the root. Same rules as <see cref="Accepted"/>.</summary>
         public event Action<RootRotation>? RootRotated;
@@ -287,14 +309,19 @@ namespace SpawnDev.Swarm.Registry
             foreach (Action<T> h in handlers.GetInvocationList()) { try { h(arg); } catch { } } // a listener never fails the accepting path
         }
 
-        private void RaiseChanged()
+        private void RaiseChanged() => Raise(TrustStateChanged);
+
+        private static void Raise(Action? handlers)
         {
-            if (TrustStateChanged is not { } handlers) return;
+            if (handlers == null) return;
             foreach (Action h in handlers.GetInvocationList()) { try { h(); } catch { } }
         }
 
-        /// <summary>Checks a registry against every rule and adopts it as <see cref="Current"/> only when all pass.</summary>
-        public Task<RegistryDecision> AcceptAsync(byte[] registryWire) => AcceptAsync(registryWire, Array.Empty<byte[]>());
+        /// <summary>
+        /// Checks a registry against every rule and adopts it as <see cref="Current"/> only when all pass. This is the call for a registry that
+        /// was signed on this device: one with the next number is taken to follow the current one.
+        /// </summary>
+        public Task<RegistryDecision> AcceptAsync(byte[] registryWire) => AcceptAsync(registryWire, Array.Empty<byte[]>(), null, signedHere: true);
 
         /// <summary>
         /// As <see cref="AcceptAsync(byte[])"/>, for a registry that comes with its <paramref name="proof"/> (the sender's
@@ -306,7 +333,7 @@ namespace SpawnDev.Swarm.Registry
         public Task<RegistryDecision> AcceptAsync(byte[] registryWire, IReadOnlyList<byte[]> proof) => AcceptAsync(registryWire, proof, null);
 
         /// <summary>As the public overload, with the sender's <see cref="History"/> (null: it sent none).</summary>
-        internal async Task<RegistryDecision> AcceptAsync(byte[] registryWire, IReadOnlyList<byte[]> proof, IReadOnlyList<RegistryRef>? history)
+        internal async Task<RegistryDecision> AcceptAsync(byte[] registryWire, IReadOnlyList<byte[]> proof, IReadOnlyList<RegistryRef>? history, bool signedHere = false)
         {
             if (proof.Count > MaxProofLength) return RegistryDecision.Malformed;
             SwarmRegistry candidate;
@@ -317,7 +344,10 @@ namespace SpawnDev.Swarm.Registry
             await _gate.WaitAsync().ConfigureAwait(false);
             try
             {
+                // Of the sender's history only what leads to this registry counts.
+                if (history != null && (history.Count == 0 || !history[^1].Is(RegistryRef.Of(candidate)))) history = null;
                 var (before, mine) = (Current, History);
+                var follows = before != null && (signedHere && candidate.Seq == before.Seq + 1 || SignersUnder(before).All(k => k == Convert.ToHexString(candidate.Signer)));
                 var decision = await EvaluateAsync(candidate).ConfigureAwait(false);
                 if (steps.Count > 0 && decision is RegistryDecision.SignerNotAuthorized or RegistryDecision.SignerRevoked)
                 {
@@ -325,19 +355,21 @@ namespace SpawnDev.Swarm.Registry
                     {
                         // One this device cannot use (it is past it already, say) is skipped: only the registry itself counts in the end.
                         decision = await EvaluateAsync(step).ConfigureAwait(false);
-                        if (decision == RegistryDecision.Accepted) Adopt(step);
+                        if (decision == RegistryDecision.Accepted) Adopt(step, UpTo(history, step), follows: false);
                         else if (decision == RegistryDecision.BadSignature) break;
                     }
                     if (decision != RegistryDecision.BadSignature) decision = await EvaluateAsync(candidate).ConfigureAwait(false);
                 }
-                // Of the sender's history only what leads to this registry counts.
-                if (history != null && (history.Count == 0 || !history[^1].Is(RegistryRef.Of(candidate)))) history = null;
-                if (decision == RegistryDecision.Accepted) Adopt(candidate, history);
-                RegistryFork? fork = null;
-                if (decision == RegistryDecision.NotNewer && await IsNewRivalAsync(candidate).ConfigureAwait(false)) fork = new RegistryFork(candidate, Current!, LastCommonSeq(mine, history), WasCurrent: false);
-                if (Current is { } current && !ReferenceEquals(current, before))
+                if (decision == RegistryDecision.Accepted) Adopt(candidate, history, follows);
+                var forks = new List<RegistryFork>();
+                if (decision == RegistryDecision.NotNewer && await IsNewRivalAsync(candidate).ConfigureAwait(false)) forks.Add(new RegistryFork(candidate, Current!, LastCommonSeq(mine, history), WasCurrent: false));
+                var changed = !ReferenceEquals(Current, before);
+                if (changed && before != null && Judge(before, mine, history, follows) is { } dropped) forks.Add(dropped);
+                // A history says something only with a registry that was taken here: with a refused one it is anybody's word.
+                var (late, settled, learned) = history == null || decision is not (RegistryDecision.Accepted or RegistryDecision.NotNewer) ? (Array.Empty<RegistryFork>(), false, false) : Settle(history);
+                forks.AddRange(late);
+                if (Current is { } current && changed)
                 {
-                    if (before != null && !Follows(current, before, history)) fork = new RegistryFork(before, current, LastCommonSeq(mine, history), WasCurrent: true);
                     Raise(Accepted, current);
                     RaiseChanged();
                     // A held takeover may be authorised now.
@@ -346,18 +378,116 @@ namespace SpawnDev.Swarm.Registry
                     foreach (var held in _pending.Values.SelectMany(l => l).OrderBy(h => current.IsActiveOwner(h.EffectiveSigner) ? 0 : 1).ToList())
                         await AcceptRotationCoreAsync(held, null, Array.Empty<SwarmRegistry>()).ConfigureAwait(false);
                 }
-                if (fork != null) Raise(RegistryForked, fork);
+                else if (settled) RaiseChanged();
+                if (learned && !changed) Raise(HistoryLearned);
+                foreach (var fork in forks) Raise(RegistryForked, fork);
                 return decision;
             }
             finally { _gate.Release(); }
         }
 
-        // False when it is known that `now` does not follow from `before`: same number, or the sender's history has another one in its place.
-        private static bool Follows(SwarmRegistry now, SwarmRegistry before, IReadOnlyList<RegistryRef>? history)
+        /// <summary>
+        /// Takes in what a peer said its registry follows (<see cref="History"/>), when that is on the line of <see cref="Current"/>: the peer may
+        /// remember more than the device <see cref="Current"/> came from. A history is only a member's word: call it for authenticated peers.
+        /// </summary>
+        internal async Task LearnHistoryAsync(IReadOnlyList<RegistryRef> theirs)
         {
-            if (now.Seq == before.Seq) return false;
-            var mine = RegistryRef.Of(before);
-            return history == null || history.All(h => h.Seq != mine.Seq || h.Is(mine));
+            if (!CanLearnFrom(theirs)) return;
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var (forks, settled, learned) = Settle(theirs);
+                if (settled) RaiseChanged();
+                if (learned) Raise(HistoryLearned);
+                foreach (var fork in forks) Raise(RegistryForked, fork);
+            }
+            finally { _gate.Release(); }
+        }
+
+        /// <summary>Whether <see cref="LearnHistoryAsync"/> could change anything. Cheap.</summary>
+        internal bool CanLearnFrom(IReadOnlyList<RegistryRef> theirs)
+        {
+            lock (_state)
+            {
+                var line = OnMyLine(theirs);
+                return line.Count > 0 && (line[0].Seq < _history[0].Seq && _history.Count < MaxHistory || _unsettled.Any(u => u.Registry.Seq >= line[0].Seq || theirs.Count >= MaxHistory));
+            }
+        }
+
+        /// <summary>How much this device knows of its line: changes whenever <see cref="LearnHistoryAsync"/> changed something.</summary>
+        internal (int Known, int Unsettled) HistoryState { get { lock (_state) return (_history.Count, _unsettled.Count); } }
+
+        // The part of a history that Current follows from: up to the last registry that is known here to be on Current's line.
+        private List<RegistryRef> OnMyLine(IReadOnlyList<RegistryRef> theirs)
+        {
+            var last = theirs.Count - 1;
+            while (last >= 0 && !_history.Any(theirs[last].Is)) last--;
+            return theirs.Take(last + 1).ToList();
+        }
+
+        private static IReadOnlyList<RegistryRef>? UpTo(IReadOnlyList<RegistryRef>? history, SwarmRegistry registry)
+        {
+            var part = history?.Where(h => h.Seq <= registry.Seq).ToList();
+            return part is { Count: > 0 } && part[^1].Is(RegistryRef.Of(registry)) ? part : null;
+        }
+
+        // Current has just taken the place of `before`. The fork, when it is known that it does not follow it; kept as unsettled when nobody said.
+        private RegistryFork? Judge(SwarmRegistry before, IReadOnlyList<RegistryRef> mine, IReadOnlyList<RegistryRef>? history, bool follows)
+        {
+            lock (_state)
+            {
+                var now = Current!;
+                var was = RegistryRef.Of(before);
+                var line = history == null ? null : OnMyLine(history);
+                if (now.Seq == was.Seq || line != null && line.Any(h => h.Seq == was.Seq && !h.Is(was))) return new RegistryFork(before, now, LastCommonSeq(mine, line), WasCurrent: true);
+                if (follows) return null;
+                var confirmed = line != null && line.Any(was.Is);
+                if (confirmed && !Undoes(now, before) || _unsettled.Any(u => RegistryRef.Of(u.Registry).Is(was))) return null;
+                _unsettled.Add(new Unsettled(before, mine, confirmed));
+                if (_unsettled.Count > MaxUnsettled) _unsettled.RemoveAt(0);
+                return null;
+            }
+        }
+
+        // Judges what is unsettled by another device's history, and learns from it what lies before what is known here.
+        private (IReadOnlyList<RegistryFork> Forks, bool Settled, bool Learned) Settle(IReadOnlyList<RegistryRef> theirs)
+        {
+            var forks = new List<RegistryFork>();
+            lock (_state)
+            {
+                var line = OnMyLine(theirs);
+                if (line.Count == 0) return (forks, false, false);
+                var settled = false;
+                foreach (var u in _unsettled.ToList())
+                {
+                    var was = RegistryRef.Of(u.Registry);
+                    var dropped = line.Any(h => h.Seq == was.Seq && !h.Is(was));
+                    var confirmed = line.Any(was.Is);
+                    // No device remembers more than MaxHistory: from here on nobody can tell. What is gone is told, what is not needs no telling.
+                    var forgotten = !dropped && !confirmed && theirs.Count >= MaxHistory && line[0].Seq > was.Seq;
+                    if (!dropped && !confirmed && !forgotten) continue;
+                    var undone = Undoes(Current!, u.Registry);
+                    if (confirmed && undone && u.Confirmed) continue;
+                    settled = true;
+                    if (confirmed && undone) { _unsettled[_unsettled.IndexOf(u)] = u with { Confirmed = true }; continue; }
+                    _unsettled.Remove(u);
+                    if (dropped || forgotten && undone && !u.Confirmed) forks.Add(new RegistryFork(u.Registry, Current!, dropped ? LastCommonSeq(u.History, line) : null, WasCurrent: true));
+                }
+                var older = line.Where(h => h.Seq < _history[0].Seq).ToList();
+                var agree = line.All(h => _history.All(m => m.Seq != h.Seq || m.Is(h)));
+                var learned = older.Count > 0 && agree && _history.Count < MaxHistory;
+                if (learned) _history = older.Concat(_history).TakeLast(MaxHistory).ToList();
+                return (forks, settled || learned, learned);
+            }
+        }
+
+        // Something `before` says is not so in `now`: a key it revoked is not revoked, or one it lists is neither listed nor revoked.
+        private static bool Undoes(SwarmRegistry now, SwarmRegistry before)
+        {
+            var revoked = now.Revocations.Select(r => Convert.ToHexString(r.PublicKey)).ToHashSet();
+            var listed = now.Members.Select(m => m.DevicePublicKey).Concat(now.Owners.Select(o => o.OwnerPublicKey)).Select(Convert.ToHexString).ToHashSet();
+            return before.Revocations.Any(r => !revoked.Contains(Convert.ToHexString(r.PublicKey)))
+                || before.Members.Select(m => m.DevicePublicKey).Concat(before.Owners.Select(o => o.OwnerPublicKey)).Select(Convert.ToHexString).Any(k => !listed.Contains(k) && !revoked.Contains(k));
         }
 
         // Where two lines parted: the highest number whose registry is in both, if the next one is known in both too. Without that check a hole in
@@ -395,18 +525,18 @@ namespace SpawnDev.Swarm.Registry
             return (order != 0 ? order : id.Id.AsSpan().SequenceCompareTo(RegistryRef.Of(current).Id)) < 0;
         }
 
-        // Makes an evaluated (Accepted) registry the current one. Raises nothing.
-        private void Adopt(SwarmRegistry registry, IReadOnlyList<RegistryRef>? history = null)
+        // Makes an evaluated (Accepted) registry the current one. Raises nothing. `follows`: it is known to follow Current without a history.
+        private void Adopt(SwarmRegistry registry, IReadOnlyList<RegistryRef>? history = null, bool follows = false)
         {
             lock (_state)
             {
                 if (Current == null || registry.Seq > Current.Seq) _rivals.Clear();
                 else if (_rivals.Count < MaxRivals) _rivals.Add(RegistryRef.Of(Current).Id);
-                // Without the sender's word the next number is taken to follow Current (it does when it was signed here); after a gap, or
-                // in place of Current, what lies before is not known.
+                // What lies before is what the sender says, and what this device knows of the same line: its own history counts only when the
+                // two have a registry in common, or Current's dropped line would be handed on as if this registry followed it (Worf).
                 var known = history != null ? history.Take(history.Count - 1)
-                    : Current != null && registry.Seq == Current.Seq + 1 ? _history : Enumerable.Empty<RegistryRef>();
-                if (history is { Count: > 1 }) known = _history.Where(h => h.Seq < history[0].Seq).Concat(known);
+                    : follows && registry.Seq > Current!.Seq ? _history : Enumerable.Empty<RegistryRef>();
+                if (history != null && history.Any(h => _history.Any(h.Is))) known = _history.Where(h => h.Seq < history[0].Seq).Concat(known);
                 _history = known.Append(RegistryRef.Of(registry)).TakeLast(MaxHistory).ToList();
                 Current = registry;
                 if (registry.Signer.AsSpan().SequenceEqual(PinnedRoot))
@@ -705,6 +835,7 @@ namespace SpawnDev.Swarm.Registry
                         Current = fork.Era;
                         _history = Current == null ? new() : new() { RegistryRef.Of(Current) };
                         _rivals.Clear();
+                        _unsettled.Clear();
                         _anchor = null;
                         PinnedRoot = (byte[])keep.NewRoot.Clone();
                         RootRotationSeq = keep.Seq;
@@ -736,6 +867,12 @@ namespace SpawnDev.Swarm.Registry
         /// </summary>
         public const byte TrustStateFormatWithProof = 2;
 
+        /// <summary>
+        /// The leading format byte of a trust state that <see cref="TrustStateFormatWithProof"/> cannot hold: one with a registry of which this
+        /// device does not know yet whether it was dropped (see <see cref="RegistryForked"/>).
+        /// </summary>
+        public const byte TrustStateFormatUnsettled = 3;
+
         // Format 1 holds the pinned root's last registry and the current one: enough while nobody but the root can sign.
         private bool FitsFormat1() => _chain.All(l => l.EraProof.Count == 0) && _proof.Path.Count <= 1 && _proof.Since.Count <= 1
             && (Current == null || ReferenceEquals(Current, _anchor) || ReferenceEquals(Current, _chain.LastOrDefault()?.Era));
@@ -751,7 +888,7 @@ namespace SpawnDev.Swarm.Registry
         {
             lock (_state)
             {
-                var format = FitsFormat1() ? TrustStateFormat : TrustStateFormatWithProof;
+                var format = _unsettled.Count > 0 ? TrustStateFormatUnsettled : FitsFormat1() ? TrustStateFormat : TrustStateFormatWithProof;
                 var w = new CanonicalWriter().Tag(DomainTags.TrustState).Bytes(HiveId).Bytes(PinnedRoot).U64(RootRotationSeq);
                 if (format == TrustStateFormat)
                     w.Bytes(Current?.ToWire() ?? Array.Empty<byte>())
@@ -762,6 +899,7 @@ namespace SpawnDev.Swarm.Registry
                         .List(_proof.Since.ToList(), (x, kv) => x.Bytes(Convert.FromHexString(kv.Key)).U32((uint)(kv.Value + 1)))
                         .List(_history, (x, h) => x.U64(h.Seq).Bytes(h.Id))
                         .List(_chain, (x, l) => x.Bytes(l.Rotation.ToWire()).Bytes(l.Era?.ToWire() ?? Array.Empty<byte>()).List(l.EraProof, (y, r) => y.Bytes(r.ToWire())));
+                if (format == TrustStateFormatUnsettled) w.List(_unsettled, (x, u) => x.Bytes(u.Registry.ToWire()).List(u.History, (y, h) => y.U64(h.Seq).Bytes(h.Id)).Bool(u.Confirmed));
                 w.List(_superseded, (x, k) => x.Bytes(k))
                     .List(_refused, (x, r) => x.Bytes(r.ToWire()))
                     .List(_resolvedRoots, (x, k) => x.Bytes(k))
@@ -791,10 +929,10 @@ namespace SpawnDev.Swarm.Registry
         /// <param name="originalRoot">The hive's original root (pinned at pairing), to check where the chain starts; or null.</param>
         public static async Task<RegistryVerifier> RestoreAsync(IPortableCrypto crypto, byte[] hiveId, byte[] trustState, byte[]? originalRoot = null)
         {
-            if (trustState.Length < 1 || trustState[0] is not (TrustStateFormat or TrustStateFormatWithProof))
+            if (trustState.Length < 1 || trustState[0] is not (TrustStateFormat or TrustStateFormatWithProof or TrustStateFormatUnsettled))
                 throw new CanonicalFormatException($"Unknown trust state format {(trustState.Length < 1 ? "(empty)" : trustState[0].ToString())}.");
             var r = new CanonicalReader(trustState.AsMemory(1)).ExpectTag(DomainTags.TrustState);
-            var withProof = trustState[0] == TrustStateFormatWithProof;
+            var withProof = trustState[0] != TrustStateFormat;
             var hive = r.Bytes(); var pin = r.Bytes(); var seq = r.U64();
             byte[] currentWire = Array.Empty<byte>(), anchorWire = Array.Empty<byte>();
             List<byte[]> path = new();
@@ -808,6 +946,8 @@ namespace SpawnDev.Swarm.Registry
             }
             else { currentWire = r.Bytes(); anchorWire = r.Bytes(); }
             var chain = r.List(x => (Rotation: x.Bytes(), Era: x.Bytes(), EraProof: withProof ? x.List(y => y.Bytes()) : new List<byte[]>()));
+            var unsettled = trustState[0] != TrustStateFormatUnsettled ? new List<Unsettled>()
+                : r.List(x => new Unsettled(SwarmRegistry.FromWire(x.Bytes()), x.List(y => new RegistryRef(y.U64(), y.Bytes())), x.Bool()));
             var superseded = r.List(x => x.Bytes());
             var refused = r.List(x => x.Bytes());
             var resolvedRoots = r.List(x => x.Bytes());
@@ -865,6 +1005,7 @@ namespace SpawnDev.Swarm.Registry
                 v._proof = v._proof with { Since = v._proof.Since.ToDictionary(kv => kv.Key, kv => kept.GetValueOrDefault(kv.Key, kv.Value)) };
             }
             if (v.Current != null) v._history = history.Count > 0 && history[^1].Is(RegistryRef.Of(v.Current)) ? history : new() { RegistryRef.Of(v.Current) };
+            v._unsettled.AddRange(unsettled);
             if (conflictAccepted.Length > 0 && conflictRival.Length > 0)
                 v.Conflict = new RotationConflict(await Verified(crypto, conflictAccepted, "A conflict contender").ConfigureAwait(false),
                     await Verified(crypto, conflictRival, "A conflict contender").ConfigureAwait(false));

@@ -168,7 +168,7 @@ while an owner was added, does not know a co-owner, so it refused what that co-o
   proof too). A new device pins the new root, so nothing proves a co-owner to it until the new root has signed once.
 - **Limits.** 32 per registry, 64 era-proof registries and 128 KB of them per chain message (newest links first). A bad signature in a
   proof ends it. A push costs its sender's budget as before.
-- **Trust state** format 2 holds the path and the history (next section). Format 1 is still written for a hive with a single owner.
+- **Trust state** format 2 holds the path and the history (next section), format 3 also what is unsettled. Format 1 is still written for a hive with a single owner.
 
 ### Two owners sign while apart (Worf's finding, Seven 2026-12-24; Swarm 0.3.17)
 
@@ -191,6 +191,14 @@ one change is gone without a word.
 - **Nothing is merged by the library:** whether "add the phone" still holds after the other owner's change is for the app or a person. An app that makes
   changes again by itself checks that its key is still an owner in `Current`, makes nobody an owner whom the other line removed, and notes
   what it still has to do before it signs (the event does not come again after a restart). Only the dropped side signs, so it ends.
+- **"Not known" is not "follows"** (Worf, 2026-12-25; 0.3.18). A device that was let in meanwhile has a history of one entry. An owner that met it first
+  adopted its N+2 without a word, and when it then met the other owner both held the same registry and nothing was compared. Now the registry
+  held until then is kept as unsettled (at most 8, with what was known of its line, in trust state format 3) and judged by the first history that
+  reaches it: with a newer registry, after the handshake's proof when both hold the same one, or in a push. Every device takes over what lies before
+  what it knows itself and pushes that on once. Own entries that the sender's history does not share are not handed on.
+  - A history is one member's word. When it says "follows" and yet something the old registry said is no longer so (a revoked key is not revoked, a listed
+    one is gone), the matter stays open for another device's word against it. A history that comes with a refused registry is not looked at.
+  - Beyond 32 registries nobody can tell: told only when something is no longer so, `LastCommonSeq` null.
 - **Not solved by the devices:** on C's side a device D is an owner that B's side never heard of, and D signs. A member on B's side with the same number
   or a higher one refuses it (it cannot tell this from a removed owner coming back) until an owner known to both sides signs.
 

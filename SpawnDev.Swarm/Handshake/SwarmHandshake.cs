@@ -207,6 +207,9 @@ namespace SpawnDev.Swarm.Handshake
             if (!await SwarmKey.VerifyAsync(_crypto, peer.DevicePublicKey, expected, frame.Body))
                 return Fail(HandshakeFailure.BadProof, "the proof does not verify for this connection");
 
+            // 5. Both can hold the same registry and this side not know what it follows (RegistryVerifier.RegistryForked): the peer may.
+            await _verifier.LearnHistoryAsync(peerHistory);
+
             return new SwarmHandshakeResult(HandshakeFailure.None, "authenticated", peer.DevicePublicKey, member.Role) { PeerVersion = peer.Version };
         }
 
