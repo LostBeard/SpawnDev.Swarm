@@ -90,7 +90,7 @@ namespace SpawnDev.Swarm.Handshake
                 _spokeLast = false;
                 if (_forward != null) { _forward(message); return; }
                 // A peer that overruns the bounded inbox is closed, not buffered without limit (PLAN-Swarm: flow control).
-                if (!_inbox.Writer.TryWrite(message)) Close();
+                if (!_inbox.Writer.TryWrite(message)) { message.Dispose(); Close(); }
             }
         }
 
@@ -138,6 +138,7 @@ namespace SpawnDev.Swarm.Handshake
         {
             if (Interlocked.Exchange(ref _closing, 1) != 0) return;
             _inbox.Writer.TryComplete(new InvalidOperationException("The control channel was closed."));
+            while (_inbox.Reader.TryRead(out var left)) left.Dispose(); // nobody reads these any more
             // Close the whole CONNECTION, not just this channel (PLAN-Swarm: anything before authentication that is not a
             // handshake frame "closes the connection"). A data-channel close is local only on desktop (no SCTP stream reset), so
             // closing only swarm-ctl left the peer's connection, and swarm-bulk, open until its own timeout.
