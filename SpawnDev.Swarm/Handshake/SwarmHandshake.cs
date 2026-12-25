@@ -75,6 +75,9 @@ namespace SpawnDev.Swarm.Handshake
         /// <summary>The lowest peer handshake version accepted. A peer never falls back to an older handshake.</summary>
         public ushort MinimumVersion { get; init; } = SwarmHello.MinimumSupportedVersion;
 
+        // Test hook: runs when the registries are exchanged and this side's proof is still to be sent.
+        internal Func<Task>? BeforeProof { get; init; }
+
         /// <summary>The version this side announces (settable only so tests can play an old peer).</summary>
         public ushort AnnouncedVersion { get; init; } = SwarmHello.CurrentVersion;
 
@@ -142,15 +145,20 @@ namespace SpawnDev.Swarm.Handshake
             if (!peer.HiveId.AsSpan().SequenceEqual(_verifier.HiveId)) return Fail(HandshakeFailure.WrongHive, "peer is in another hive");
             var withProof = Math.Min(peer.Version, AnnouncedVersion) >= RegistryExchange.ProofVersion;
 
+            // What the peer knows when this ends, so that the session's registry sync can send what was adopted here meanwhile.
+            var knows = new PeerKnowledge(_verifier.Conflict);
+
             // 1b. Rotation chains, both directions (version 3): a member pinned to an older root follows a takeover, and two
             //     members that accepted different takeovers out of the same root both detect the fork.
             //     From version 5 on with which registries the sender's current one follows.
-            var myHistory = _verifier.History;
-            channel.Send(new SwarmFrame(SwarmFrameType.Rotations, RotationsBody(_verifier, withProof, myHistory)).ToBytes());
+            var (myLinks, myHistory) = (_verifier.Links, _verifier.History);
+            channel.Send(new SwarmFrame(SwarmFrameType.Rotations, RotationsBody(myLinks, withProof, myHistory)).ToBytes());
+            knows.Rotations(myLinks.Select(l => l.Rotation.ToWire()));
+            knows.Line(myHistory);
             frame = await NextAsync(channel, ct);
             if (frame.Type == SwarmFrameType.Reject) return Rejected(frame);
             if (frame.Type != SwarmFrameType.Rotations) return Fail(HandshakeFailure.UnexpectedFrame, $"expected Rotations, got {frame.Type}");
-            var (rotationFailure, peerHistory) = await ApplyRotationsAsync(frame.Body, withProof);
+            var (rotationFailure, peerHistory) = await ApplyRotationsAsync(frame.Body, withProof, knows);
             if (rotationFailure != null) return rotationFailure;
 
             // 2. Registry sync: the side with the newer registry sends it; the other verifies it before judging membership.
@@ -159,7 +167,14 @@ namespace SpawnDev.Swarm.Handshake
             //    The same number and not the same registry: two owners signed while apart. Both send, and both keep the same one.
             var mySeq = current.Seq;
             var forked = mySeq == peer.RegistrySeq && myHistory.Count > 0 && peerHistory.Count > 0 && !myHistory[^1].Is(peerHistory[^1]);
-            if (mySeq > peer.RegistrySeq || forked) SendRegistry(channel, withProof);
+            if (peerHistory.Count > 0) knows.Holds(peerHistory[^1]);
+            else if (mySeq == peer.RegistrySeq) knows.Holds(RegistryRef.Of(current)); // a peer before version 5 cannot say more than the number
+            if (mySeq > peer.RegistrySeq || forked)
+            {
+                var sent = SendRegistry(channel, withProof);
+                knows.Holds(sent[^1]);
+                knows.Line(sent);
+            }
             if (peer.RegistrySeq > mySeq || forked)
             {
                 // The registries that prove the newest one come first, each in its own frame (one message stays one registry long).
@@ -184,6 +199,8 @@ namespace SpawnDev.Swarm.Handshake
                 // NotNewer: the rotation step already delivered it (as an era registry) or something newer, or of two with one number this
                 // device's own stands.
                 if (decision is not (RegistryDecision.Accepted or RegistryDecision.NotNewer)) return Fail(HandshakeFailure.RegistryRejected, decision.ToString());
+                knows.Holds(RegistryRef.Of(SwarmRegistry.FromWire(newest)));
+                knows.Line(steps.Append(newest).Select(w => RegistryRef.Of(SwarmRegistry.FromWire(w))));
             }
 
             // 3. Membership, against the (possibly just updated) verified registry.
@@ -197,6 +214,7 @@ namespace SpawnDev.Swarm.Handshake
             if (fps == null) return Fail(HandshakeFailure.NoFingerprints, "DTLS has not completed on this connection");
             var transcript = await _crypto.Digest("SHA-256", HandshakeTranscript.TranscriptInput(myHelloBytes, _deviceKey.PublicKey, peerHelloBytes, peer.DevicePublicKey));
             var proof = await _deviceKey.SignAsync(HandshakeTranscript.ProofInput(transcript, fps.Local, fps.Remote));
+            if (BeforeProof != null) await BeforeProof();
             channel.Send(new SwarmFrame(SwarmFrameType.Proof, proof).ToBytes());
 
             frame = await NextAsync(channel, ct);
@@ -210,6 +228,7 @@ namespace SpawnDev.Swarm.Handshake
             // 5. Both can hold the same registry and this side not know what it follows (RegistryVerifier.RegistryForked): the peer may.
             await _verifier.LearnHistoryAsync(peerHistory);
 
+            if (channel is RtcSwarmControlChannel connection) connection.PeerKnows = knows;
             return new SwarmHandshakeResult(HandshakeFailure.None, "authenticated", peer.DevicePublicKey, member.Role) { PeerVersion = peer.Version };
         }
 
@@ -227,27 +246,31 @@ namespace SpawnDev.Swarm.Handshake
                 : Fail(HandshakeFailure.PeerRejected, reason);
         }
 
-        private void SendRegistry(ISwarmControlChannel channel, bool withProof)
+        // Returns what was sent, ending in the current registry.
+        private List<RegistryRef> SendRegistry(ISwarmControlChannel channel, bool withProof)
         {
             var path = _verifier.ProofPath; // ends in the current registry
-            if (!withProof) { channel.Send(new SwarmFrame(SwarmFrameType.Registry, path[^1].ToWire()).ToBytes()); return; }
+            if (!withProof) { channel.Send(new SwarmFrame(SwarmFrameType.Registry, path[^1].ToWire()).ToBytes()); return new() { RegistryRef.Of(path[^1]) }; }
             for (int i = 0; i < path.Count; i++)
                 channel.Send(new SwarmFrame(SwarmFrameType.Registry, new CanonicalWriter().Bool(i < path.Count - 1).Bytes(path[i].ToWire()).ToArray()).ToBytes());
+            return path.Select(RegistryRef.Of).ToList();
         }
 
-        private static byte[] RotationsBody(RegistryVerifier verifier, bool withProof, IReadOnlyList<RegistryRef> history)
+        private static byte[] RotationsBody(IReadOnlyList<RegistryVerifier.ChainLink> links, bool withProof, IReadOnlyList<RegistryRef> history)
         {
-            var w = new CanonicalWriter().Tag(HandshakeTags.Rotations).Chain(verifier.Links, withProof);
+            var w = new CanonicalWriter().Tag(HandshakeTags.Rotations).Chain(links, withProof);
             return (withProof ? w.History(history) : w).ToArray();
         }
 
         /// <summary>Applies the peer's rotation chain in order, each era registry first when this device lacks it. Null when all is well.</summary>
-        private async Task<(SwarmHandshakeResult? Failure, IReadOnlyList<RegistryRef> History)> ApplyRotationsAsync(byte[] body, bool withProof)
+        private async Task<(SwarmHandshakeResult? Failure, IReadOnlyList<RegistryRef> History)> ApplyRotationsAsync(byte[] body, bool withProof, PeerKnowledge knows)
         {
             var r = new CanonicalReader(body).ExpectTag(HandshakeTags.Rotations);
             var links = r.Chain(withProof);
             IReadOnlyList<RegistryRef> history = withProof ? r.History() : Array.Empty<RegistryRef>();
             r.End();
+            knows.Rotations(links.Select(l => l.Rotation));
+            knows.Line(history);
             return (await ApplyLinksAsync(links, history), history);
         }
 

@@ -208,6 +208,21 @@ namespace SpawnDev.Swarm.Registry
             }
         }
 
+        /// <summary>Why <see cref="CanIntroduceDevices"/> says no, for the person and for a log; null when it says yes.</summary>
+        internal string? WhyNotIntroduce(byte[] ownerPublicKey)
+        {
+            lock (_state)
+            {
+                if (CanIntroduceDevices(ownerPublicKey)) return null;
+                if (Current is not { } now) return "This device cannot let a new one in: it has no verified registry.";
+                var number = $"the hive's current registry (number {now.Seq})";
+                if (now.IsRevoked(ownerPublicKey)) return $"This device cannot let a new one in: its key is revoked in {number}.";
+                if (!now.IsActiveOwner(ownerPublicKey)) return $"This device cannot let a new one in: it is not an owner in {number}.";
+                if (IsSuperseded(ownerPublicKey)) return $"This device cannot let a new one in now: its key was the hive's root before another owner took over, and the new root has not listed it as an owner in {number}.";
+                return "This device cannot let a new one in now: a new device could not check what it signs. The hive's root has changed, or many owners in a row were made by other owners, and the root has not signed a registry since.";
+            }
+        }
+
         /// <summary>The rotations an owner refused when resolving conflicts on this device (refused again whenever re-delivered).</summary>
         public IReadOnlyList<RootRotation> RefusedRotations { get { lock (_state) return _refused.ToList(); } }
 

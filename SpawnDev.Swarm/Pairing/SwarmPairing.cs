@@ -200,8 +200,6 @@ namespace SpawnDev.Swarm.Pairing
             _verifier = verifier;
         }
 
-        private const string CannotIntroduce = "This device cannot let a new one in now: its key may not sign the hive's current registry, or the hive's root has just changed and the new root has not signed a registry yet.";
-
         /// <summary>
         /// Issues a single-use invite valid for <paramref name="validFor"/>. Pass <paramref name="trackerUrl"/> so the new device
         /// can find this one (<see cref="ListenAsync"/>, <see cref="PairingGuest.JoinViaTrackerAsync"/>). The device it enrolls gets
@@ -216,7 +214,7 @@ namespace SpawnDev.Swarm.Pairing
         public PairingInvite CreateInvite(TimeSpan validFor, string? trackerUrl = null, SwarmRole role = SwarmRole.Worker, bool coOwner = false)
         {
             if (!Enum.IsDefined(role)) throw new ArgumentOutOfRangeException(nameof(role));
-            if (_verifier.Current != null && !_verifier.CanIntroduceDevices(_ownerKey.PublicKey)) throw new InvalidOperationException(CannotIntroduce);
+            if (_verifier.Current != null && _verifier.WhyNotIntroduce(_ownerKey.PublicKey) is { } why) throw new InvalidOperationException(why);
             var token = RandomNumberGenerator.GetBytes(32);
             var expires = DateTimeOffset.UtcNow.Add(validFor).ToUnixTimeMilliseconds();
             lock (_tokens) _tokens[Convert.ToHexString(token)] = (expires, false, role, coOwner);
@@ -334,7 +332,7 @@ namespace SpawnDev.Swarm.Pairing
 
             var code = await PairingMath.ShortCodeAsync(_crypto, nonceNew, nonceOwner, fps.Remote, fps.Local, devicePub, _ownerKey.PublicKey);
             // Known before the owner compares codes, not after.
-            if (_verifier.Current != null && !_verifier.CanIntroduceDevices(_ownerKey.PublicKey)) return new(PairingOutcome.RegistryRejected, CannotIntroduce, devicePub, code);
+            if (_verifier.Current != null && _verifier.WhyNotIntroduce(_ownerKey.PublicKey) is { } why) return new(PairingOutcome.RegistryRejected, why, devicePub, code);
             if (!await confirm(new PairingPrompt(code, label, devicePub))) return new(PairingOutcome.Declined, "the owner did not confirm the code", devicePub, code);
 
             var current = _verifier.Current ?? throw new InvalidOperationException("The owner device has no verified registry.");

@@ -63,6 +63,9 @@ namespace SpawnDev.Swarm.Transport
         // Test hook: the handshake version this connector announces (to play a 0.3.0 member).
         internal ushort? HandshakeAnnouncedVersion { get; init; }
 
+        // Test hook: see SwarmHandshake.BeforeProof.
+        internal Func<Task>? BeforeProof { get; init; }
+
         /// <summary>Raised when a peer the tracker introduced fails the handshake. Its connection closes as soon as it has the reason (seconds at most).</summary>
         public event Action<SwarmHandshakeResult>? OnHandshakeFailed;
 
@@ -242,8 +245,8 @@ namespace SpawnDev.Swarm.Transport
                 }
             }
             var handshake = HandshakeAnnouncedVersion is { } v
-                ? new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout, AnnouncedVersion = v }
-                : new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout };
+                ? new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout, BeforeProof = BeforeProof, AnnouncedVersion = v }
+                : new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout, BeforeProof = BeforeProof };
             var result = await handshake.RunAsync(ctl);
             if (!result.Succeeded) { OnHandshakeFailed?.Invoke(result); return; } // the handshake closes the connection, once the peer has its Reject
             var session = new SwarmSession(result.PeerDevicePublicKey!, _verifier, ctl, state.Bulk!)
@@ -262,6 +265,19 @@ namespace SpawnDev.Swarm.Transport
             // still-connected peer connection would otherwise block that peer from reconnecting until ICE gives up (~17.5 s).
             // Not before the peer has the goodbye: closing the connection would drop it, and the peer would see a lost connection.
             _ = session.Finished.ContinueWith(_ => { try { state.Pc.Close(); } catch { } lock (_lock) _unfinished.Remove(session); }, TaskScheduler.Default);
+            // The handshake judged the peer by the registry of that moment. When one adopted since then removes the peer or this device,
+            // OnRegistryAdopted did not know this session yet: end it the same way, and the app never gets it.
+            var now = _verifier.Current;
+            var peerIsIn = now != null && now.HasRole(session.PeerDevicePublicKey, SwarmRole.Worker);
+            if (!peerIsIn || !now!.HasRole(_deviceKey.PublicKey, SwarmRole.Worker))
+            {
+                await Task.Delay(RevocationGrace); // the push that says so has to leave first
+                if (peerIsIn) { session.Close(); return; }
+                session.OnRegistryChanged();
+                OnHandshakeFailed?.Invoke(new SwarmHandshakeResult(now != null && now.IsRevoked(session.PeerDevicePublicKey) ? HandshakeFailure.PeerRevoked : HandshakeFailure.PeerNotEnrolled,
+                    "the peer was removed from the hive during the handshake", session.PeerDevicePublicKey, null));
+                return;
+            }
             if (OnSession != null) await OnSession(session);
         }
 

@@ -64,7 +64,8 @@ namespace SpawnDev.Swarm.Transport
 
         /// <summary>
         /// Adds a session (before <see cref="SwarmSession.Start"/>) when its peer understands pushes (handshake version 4 or later) and
-        /// no other component owns registry sync on it. Returns whether it was attached.
+        /// no other component owns registry sync on it. Returns whether it was attached. What this device adopted after it exchanged
+        /// registries with the peer in the handshake is sent now.
         /// </summary>
         public bool Attach(SwarmSession session)
         {
@@ -73,7 +74,16 @@ namespace SpawnDev.Swarm.Transport
             session.RegisterService(SwarmServiceTypes.RegistrySync, m => OnSyncAsync(session, m.Payload));
             lock (_lock) _sessions[session] = new PeerBudget();
             _ = session.Closed.ContinueWith(_ => { lock (_lock) _sessions.Remove(session); }, TaskScheduler.Default);
+            CatchUp(session);
             return true;
+        }
+
+        // Only now, with the session in the list: whatever is adopted from here on is pushed to it, so nothing falls in between.
+        private void CatchUp(SwarmSession session)
+        {
+            if (session.PeerKnows is not { } knows) return;
+            if (knows.Lacks(_verifier, session.PeerVersion)) _ = SendAsync(session, RegistryExchange.Push(_verifier, session.PeerVersion));
+            if (knows.NewConflict(_verifier) is { } conflict) _ = SendAsync(session, RegistryExchange.Push(_verifier, session.PeerVersion, Rival(conflict)));
         }
 
         private SwarmSession[] Open()
@@ -106,10 +116,12 @@ namespace SpawnDev.Swarm.Transport
 
         // A newly raised fork: forward the rival once (this event fires once per conflict), so members that only talk to this one
         // learn of it too. Each receiver judges the rival in its own context.
-        private void OnConflict(RotationConflict conflict)
+        private void OnConflict(RotationConflict conflict) => PushToAll(Rival(conflict));
+
+        private RegistryVerifier.ChainLink Rival(RotationConflict conflict)
         {
             var fork = _verifier.Links.FirstOrDefault(l => l.Rotation.OldRoot.AsSpan().SequenceEqual(conflict.Rival.OldRoot));
-            PushToAll(new RegistryVerifier.ChainLink(conflict.Rival, fork?.Era, fork?.EraProof ?? Array.Empty<SwarmRegistry>()));
+            return new RegistryVerifier.ChainLink(conflict.Rival, fork?.Era, fork?.EraProof ?? Array.Empty<SwarmRegistry>());
         }
 
         // Everything this device trusts, or only one link of the chain with the current registry, to every session.

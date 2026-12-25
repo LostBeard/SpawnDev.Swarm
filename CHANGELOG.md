@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.19 (2026-12-25)
+
+Works with 0.3.0 and later. Nothing changes on the wire. The fix works from the device that has it: update every device.
+
+- **What a device takes on while it is still connecting reaches the other side** (found by Worf with two owners in BrainSpawn). Two devices compare
+  their registries early in the handshake, and the session gets pushes only after it. A registry, a takeover, a conflict or a piece of history that
+  one of them took on in between went to every other peer and never to this one, until the next change or the next connection. An owner that signs
+  its dropped change again as soon as `RegistryForked` is raised met this often. Now a session begins with what the peer does not know yet.
+- **A device that is removed from the hive while it is connecting gets no session.** The handshake judged it by the registry of a moment before, so
+  the app was given a session with it, which ended only at its first message or after the missed heartbeats. Now `SwarmConnector` checks again: the
+  app hears `OnHandshakeFailed` (`PeerRevoked` or `PeerNotEnrolled`), and the removed device is still told. The same when this device itself leaves.
+  - If you create sessions yourself, without `SwarmConnector`: call `SwarmSession.OnRegistryChanged` once after the handshake.
+- `PairingHost.CreateInvite` and `ListenAsync` say exactly why this device cannot let a new one in, instead of naming two possible reasons.
+
 ## 0.3.18 (2026-12-25)
 
 **A hive with more than one owner should update: security.** Up to 0.3.16 the removal of a device could fail without a word:

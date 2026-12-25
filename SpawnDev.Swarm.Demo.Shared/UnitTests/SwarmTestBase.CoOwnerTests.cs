@@ -197,6 +197,8 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var host = new PairingHost(Crypto, h.B, v);
             Expect(v.CanIntroduceDevices(h.B.PublicKey) && v.CanIntroduceDevices(h.S.Root.PublicKey), "B and the root cannot invite before the takeover");
             Expect(!v.CanIntroduceDevices(h.D.PublicKey), "a device that is no owner can invite");
+            Expect(v.WhyNotIntroduce(h.B.PublicKey) == null, $"B can invite and is told why not: {v.WhyNotIntroduce(h.B.PublicKey)}");
+            Expect(v.WhyNotIntroduce(h.D.PublicKey)?.Contains("not an owner") == true, $"a device that is no owner is told: {v.WhyNotIntroduce(h.D.PublicKey)}");
             host.CreateInvite(TimeSpan.FromMinutes(5));
             await ExpectRotation(v, await RootRotation.CreateTakeoverAsync(h.C, h.S.HiveId, h.S.Root.PublicKey, 1, 3), RegistryDecision.Accepted, "C takes over");
             Expect(v.CanIntroduceDevices(h.C.PublicKey), "the new root cannot invite");
@@ -210,6 +212,8 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             v = await RegistryVerifier.RestoreAsync(Crypto, h.S.HiveId, v.ExportTrustState(), h.S.Root.PublicKey);
             Expect(v.Current?.Seq == 4 && Seqs(v.CurrentProof) == "3", $"after a restart: registry {v.Current?.Seq}, proof {Seqs(v.CurrentProof)}; expected 4 and 3");
             Expect(!v.CanIntroduceDevices(h.B.PublicKey), "B can invite after a restart, before the new root signed");
+            Expect(v.WhyNotIntroduce(h.B.PublicKey)?.Contains("root has changed") == true, $"B is told: {v.WhyNotIntroduce(h.B.PublicKey)}");
+            Expect(v.WhyNotIntroduce(h.S.Root.PublicKey)?.Contains("another owner took over") == true, $"the old root is told: {v.WhyNotIntroduce(h.S.Root.PublicKey)}");
             Expect(await new RegistryVerifier(Crypto, h.S.HiveId, h.C.PublicKey).AcceptAsync(r4.ToWire(), Proof(v)) == RegistryDecision.SignerNotAuthorized, "a device that pins the new root took B's registry with nothing from that root");
             var r5 = await SignAsync(h.S, h.C, 5, h.Members, new[] { Owner(h.B), Owner(h.C) });
             await ExpectDecision(v, r5.ToWire(), RegistryDecision.Accepted, "the new root signs");

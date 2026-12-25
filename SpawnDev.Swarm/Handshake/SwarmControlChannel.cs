@@ -66,6 +66,9 @@ namespace SpawnDev.Swarm.Handshake
         /// <summary>The wrapped data channel.</summary>
         public IRTCDataChannel DataChannel => _dc;
 
+        /// <summary>What the peer knew at the end of the handshake that ran on this channel; null when none did.</summary>
+        internal Registry.PeerKnowledge? PeerKnows { get; set; }
+
         /// <summary>
         /// Wraps an open data channel on <paramref name="pc"/>. Wrap a channel as soon as it opens: messages are buffered
         /// from then on, so nothing the peer sends before this side is ready is lost.

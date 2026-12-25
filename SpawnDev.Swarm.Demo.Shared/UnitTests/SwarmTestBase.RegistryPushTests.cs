@@ -19,16 +19,28 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
 
         private async Task<PushPair> ConnectPairAsync(Swarm s, SwarmKey a, SwarmKey b, SwarmRegistry reg, ushort? bAnnounces = null, Action<SwarmSession>? register = null)
         {
-            var va = await PairedVerifierAsync(s, reg);
-            var vb = await PairedVerifierAsync(s, reg);
+            var p = MakePair(a, await PairedVerifierAsync(s, reg), b, await PairedVerifierAsync(s, reg), bAnnounces, register);
+            await ConnectAsync(p);
+            return p;
+        }
+
+        private static async Task ConnectAsync(PushPair p)
+        {
+            await p.A.StartAsync();
+            await p.B.StartAsync();
+            await WaitForAsync(() => { lock (p.SA) lock (p.SB) return p.SA.Count > 0 && p.SB.Count > 0; }, 45000, "both sessions");
+        }
+
+        // Two connectors, not started. The last two run once each, when that side has the peer's registry and has not sent its proof yet.
+        private PushPair MakePair(SwarmKey a, RegistryVerifier va, SwarmKey b, RegistryVerifier vb, ushort? bAnnounces = null, Action<SwarmSession>? register = null,
+            Func<Task>? aMeanwhile = null, Func<Task>? bMeanwhile = null)
+        {
+            static Func<Task> Once(Func<Task>? run) => () => Interlocked.Exchange(ref run, null)?.Invoke() ?? Task.CompletedTask;
             var sa = new List<SwarmSession>();
             var sb = new List<SwarmSession>();
             Func<SwarmSession, Task> Track(List<SwarmSession> list) => ses => { register?.Invoke(ses); ses.Start(); lock (list) list.Add(ses); return Task.CompletedTask; };
-            var ca = new SwarmConnector(Crypto, a, va, TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track(sa) };
-            var cb = new SwarmConnector(Crypto, b, vb, TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track(sb), HandshakeAnnouncedVersion = bAnnounces };
-            await ca.StartAsync();
-            await cb.StartAsync();
-            await WaitForAsync(() => { lock (sa) lock (sb) return sa.Count > 0 && sb.Count > 0; }, 45000, "both sessions");
+            var ca = new SwarmConnector(Crypto, a, va, TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track(sa), BeforeProof = Once(aMeanwhile) };
+            var cb = new SwarmConnector(Crypto, b, vb, TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track(sb), BeforeProof = Once(bMeanwhile), HandshakeAnnouncedVersion = bAnnounces };
             return new PushPair(ca, cb, va, vb, sa, sb);
         }
 

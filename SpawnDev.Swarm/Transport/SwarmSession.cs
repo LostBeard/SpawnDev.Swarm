@@ -377,7 +377,14 @@ namespace SpawnDev.Swarm.Transport
             OnConnectionState(_pc.ConnectionState);
         }
 
-        /// <summary>Re-checks the peer against the current verified registry; closes the session if it was revoked or removed.</summary>
+        /// <summary>What the peer knew of the hive when its handshake ended; null when the session's channel ran none.</summary>
+        internal PeerKnowledge? PeerKnows => _controlWrapper.PeerKnows;
+
+        /// <summary>
+        /// Re-checks the peer against the current verified registry; closes the session if it was revoked or removed. <see cref="SwarmConnector"/>
+        /// does this for its sessions. If you create sessions yourself, call it after every adopted registry and once after the handshake: one
+        /// may have been adopted while it ran.
+        /// </summary>
         public void OnRegistryChanged()
         {
             var reg = _verifier.Current;
