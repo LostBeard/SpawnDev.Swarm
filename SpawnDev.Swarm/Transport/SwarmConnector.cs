@@ -25,8 +25,8 @@ namespace SpawnDev.Swarm.Transport
         private readonly string _trackerUrl;
         private readonly RTCPeerConnectionConfig? _config;
         private readonly object _lock = new();
-        private readonly Dictionary<IRTCPeerConnection, PeerState> _outbound = new();
-        private readonly Dictionary<string, PeerState> _byRemote = new();
+        // By connection, not by peer: while two offers cross, a peer has two, and the one that is given up must not get the other's channels.
+        private readonly Dictionary<IRTCPeerConnection, PeerState> _peers = new();
         private TrackerSignalingClient? _client;
         private RtcPeerConnectionRoomHandler? _handler;
         private readonly SwarmRegistrySync _sync;
@@ -66,7 +66,10 @@ namespace SpawnDev.Swarm.Transport
         // Test hook: see SwarmHandshake.BeforeProof.
         internal Func<Task>? BeforeProof { get; init; }
 
-        /// <summary>Raised when a peer the tracker introduced fails the handshake. Its connection closes as soon as it has the reason (seconds at most).</summary>
+        /// <summary>
+        /// Raised when a peer the tracker introduced fails the handshake, or no connection to it opens within <see cref="HandshakeTimeout"/>
+        /// (<see cref="HandshakeFailure.Timeout"/>, on both sides). Its connection closes as soon as it has the reason (seconds at most).
+        /// </summary>
         public event Action<SwarmHandshakeResult>? OnHandshakeFailed;
 
         /// <summary>The handshake timeout for each peer.</summary>
@@ -172,10 +175,7 @@ namespace SpawnDev.Swarm.Transport
         {
             if (_client != null) throw new InvalidOperationException("Already started.");
             _room = await RoomForHiveAsync(_crypto, _verifier.HiveId);
-            _handler = new RtcPeerConnectionRoomHandler(_config) { DataChannelLabel = RtcSwarmControlChannel.Label };
-            _handler.OnPeerConnectionCreated = OnPeerConnectionCreated;
-            _handler.OnPeerConnection += OnPeerConnection;
-            _handler.OnDataChannel += OnDataChannel;
+            Prepare();
             if (UseTrackerTurn) _handler.ConfigProvider = () => TrackerTurn.Merge(_config, _client?.TurnCredentials);
             _client = new TrackerSignalingClient(_trackerUrl, RandomNumberGenerator.GetBytes(20), ConfigureSocket);
             _client.Subscribe(_room, _handler);
@@ -187,40 +187,63 @@ namespace SpawnDev.Swarm.Transport
             else await _client.AnnounceAsync(_room, new AnnounceOptions { Event = "started", NumWant = NumWant }, cancellationToken);
         }
 
+        // Test hook: the connector without a tracker; the test carries offers and answers.
+        [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(_handler))]
+        internal RtcPeerConnectionRoomHandler Prepare()
+        {
+            _handler = new RtcPeerConnectionRoomHandler(_config) { DataChannelLabel = RtcSwarmControlChannel.Label };
+            _handler.OnPeerConnectionCreated = OnPeerConnectionCreated;
+            _handler.OnPeerConnection += OnPeerConnection;
+            _handler.OnPeerDataChannel += OnDataChannel;
+            _handler.OnPeerConnectionDropped += Forget;
+            return _handler;
+        }
+
+        // Test hook: the connections this connector keeps a state for.
+        internal int Tracked { get { lock (_lock) return _peers.Count; } }
+
         private Task OnPeerConnectionCreated(IRTCPeerConnection pc, string remoteHex)
         {
-            lock (_lock)
-            {
-                if (remoteHex.Length == 0)
-                {
-                    // An offer this side makes: the handler created swarm-ctl; add swarm-bulk and wrap it now.
-                    var bulk = pc.CreateDataChannel(SwarmSession.BulkLabel);
-                    _outbound[pc] = new PeerState { Pc = pc, Bulk = new RtcSwarmControlChannel(pc, bulk) };
-                }
-                else
-                {
-                    // An offer from the peer: its channels arrive through OnDataChannel.
-                    _byRemote[remoteHex] = new PeerState { Pc = pc };
-                }
-            }
+            var state = new PeerState { Pc = pc };
+            // An offer this side makes: the handler created swarm-ctl; add swarm-bulk and wrap it now. The channels of an offer from the peer arrive later.
+            if (remoteHex.Length == 0) state.Bulk = new RtcSwarmControlChannel(pc, pc.CreateDataChannel(SwarmSession.BulkLabel));
+            lock (_lock) _peers[pc] = state;
             return Task.CompletedTask;
         }
 
+        // The channels of an offer from the peer come with the connection. Without this, an attempt that never connects ended on this side without a word.
         private void OnPeerConnection(IRTCPeerConnection pc, string remoteHex)
         {
-            lock (_lock)
-            {
-                if (_outbound.Remove(pc, out var state)) _byRemote[remoteHex] = state;
-            }
+            lock (_lock) if (_peers.TryGetValue(pc, out var state) && state.Bulk == null) _ = WaitForChannelsAsync(state);
         }
 
-        private void OnDataChannel(IRTCDataChannel dc, string remoteHex)
+        private async Task WaitForChannelsAsync(PeerState state)
+        {
+            await Task.Delay(HandshakeTimeout);
+            lock (_lock) if (state.HandshakeStarted) return;
+            GiveUp(state, "the connection never opened");
+        }
+
+        private void GiveUp(PeerState state, string detail)
+        {
+            bool gaveWay;
+            lock (_lock) gaveWay = !_peers.Remove(state.Pc); // for another connection to the same peer: no failure
+            try { state.Pc.Close(); } catch { }
+            if (!gaveWay) OnHandshakeFailed?.Invoke(new SwarmHandshakeResult(HandshakeFailure.Timeout, detail, null, null));
+        }
+
+        private void Forget(IRTCPeerConnection pc)
+        {
+            lock (_lock) _peers.Remove(pc);
+        }
+
+        private void OnDataChannel(IRTCPeerConnection pc, IRTCDataChannel dc, string remoteHex)
         {
             PeerState? ready = null;
             lock (_lock)
             {
-                if (!_byRemote.TryGetValue(remoteHex, out var state)) return;
-                var wrapped = new RtcSwarmControlChannel(state.Pc, dc);
+                if (!_peers.TryGetValue(pc, out var state)) return;
+                var wrapped = new RtcSwarmControlChannel(pc, dc);
                 if (dc.Label == RtcSwarmControlChannel.Label) state.Control ??= wrapped;
                 else if (dc.Label == SwarmSession.BulkLabel) state.Bulk ??= wrapped;
                 else { try { dc.Close(); } catch { } return; }
@@ -239,8 +262,7 @@ namespace SpawnDev.Swarm.Transport
                 if (ctl.DataChannel.ReadyState == "open") open.TrySetResult();
                 if (await Task.WhenAny(open.Task, Task.Delay(HandshakeTimeout)) != open.Task)
                 {
-                    try { state.Pc.Close(); } catch { }
-                    OnHandshakeFailed?.Invoke(new SwarmHandshakeResult(HandshakeFailure.Timeout, "swarm-ctl never opened", null, null));
+                    GiveUp(state, "swarm-ctl never opened");
                     return;
                 }
             }
@@ -248,7 +270,7 @@ namespace SpawnDev.Swarm.Transport
                 ? new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout, BeforeProof = BeforeProof, AnnouncedVersion = v }
                 : new SwarmHandshake(_crypto, _deviceKey, _verifier) { Timeout = HandshakeTimeout, BeforeProof = BeforeProof };
             var result = await handshake.RunAsync(ctl);
-            if (!result.Succeeded) { OnHandshakeFailed?.Invoke(result); return; } // the handshake closes the connection, once the peer has its Reject
+            if (!result.Succeeded) { Forget(state.Pc); OnHandshakeFailed?.Invoke(result); return; } // the handshake closes the connection, once the peer has its Reject
             var session = new SwarmSession(result.PeerDevicePublicKey!, _verifier, ctl, state.Bulk!)
             {
                 HeartbeatInterval = HeartbeatInterval,
@@ -264,7 +286,7 @@ namespace SpawnDev.Swarm.Transport
             // keeps a CONNECTED connection against duplicate offers from the same peer (RTC 2.5.1), so a dead session's
             // still-connected peer connection would otherwise block that peer from reconnecting until ICE gives up (~17.5 s).
             // Not before the peer has the goodbye: closing the connection would drop it, and the peer would see a lost connection.
-            _ = session.Finished.ContinueWith(_ => { try { state.Pc.Close(); } catch { } lock (_lock) _unfinished.Remove(session); }, TaskScheduler.Default);
+            _ = session.Finished.ContinueWith(_ => { try { state.Pc.Close(); } catch { } lock (_lock) { _unfinished.Remove(session); _peers.Remove(state.Pc); } }, TaskScheduler.Default);
             // The handshake judged the peer by the registry of that moment. When one adopted since then removes the peer or this device,
             // OnRegistryAdopted did not know this session yet: end it the same way, and the app never gets it.
             var now = _verifier.Current;
@@ -308,6 +330,7 @@ namespace SpawnDev.Swarm.Transport
                 try { await _client.AnnounceAsync(_room, new AnnounceOptions { Event = "stopped" }); } catch { }
                 await _client.DisposeAsync();
             }
+            lock (_lock) _peers.Clear(); // attempts still waiting end without a report
             _handler?.Dispose();
             _verifier.Accepted -= OnRegistryAdopted;
             _sync.Dispose();

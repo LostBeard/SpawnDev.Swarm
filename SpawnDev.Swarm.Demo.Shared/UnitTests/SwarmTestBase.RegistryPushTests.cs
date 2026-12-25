@@ -33,14 +33,14 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
 
         // Two connectors, not started. The last two run once each, when that side has the peer's registry and has not sent its proof yet.
         private PushPair MakePair(SwarmKey a, RegistryVerifier va, SwarmKey b, RegistryVerifier vb, ushort? bAnnounces = null, Action<SwarmSession>? register = null,
-            Func<Task>? aMeanwhile = null, Func<Task>? bMeanwhile = null)
+            Func<Task>? aMeanwhile = null, Func<Task>? bMeanwhile = null, TimeSpan? timeout = null)
         {
             static Func<Task> Once(Func<Task>? run) => () => Interlocked.Exchange(ref run, null)?.Invoke() ?? Task.CompletedTask;
             var sa = new List<SwarmSession>();
             var sb = new List<SwarmSession>();
             Func<SwarmSession, Task> Track(List<SwarmSession> list) => ses => { register?.Invoke(ses); ses.Start(); lock (list) list.Add(ses); return Task.CompletedTask; };
-            var ca = new SwarmConnector(Crypto, a, va, TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track(sa), BeforeProof = Once(aMeanwhile) };
-            var cb = new SwarmConnector(Crypto, b, vb, TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track(sb), BeforeProof = Once(bMeanwhile), HandshakeAnnouncedVersion = bAnnounces };
+            var ca = new SwarmConnector(Crypto, a, va, TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track(sa), BeforeProof = Once(aMeanwhile), HandshakeTimeout = timeout ?? TimeSpan.FromSeconds(15) };
+            var cb = new SwarmConnector(Crypto, b, vb, TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track(sb), BeforeProof = Once(bMeanwhile), HandshakeAnnouncedVersion = bAnnounces, HandshakeTimeout = timeout ?? TimeSpan.FromSeconds(15) };
             return new PushPair(ca, cb, va, vb, sa, sb);
         }
 

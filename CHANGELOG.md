@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.20 (not released)
+
+Works with 0.3.0 and later. Nothing changes on the wire.
+
+- **Two devices that offer each other a connection at the same moment could miss each other** until the next announce. When the answer to its own
+  offer came while a device still worked on the other's, and that one won, it gave the new connection's channels to the one it had just given up.
+- **A device that stays in the hive for hours no longer collects connections**: those of offers that nobody answered stayed open, up to five with every
+  announce (SpawnDev.RTC 2.5.23), and the connector kept a record of each one it ever had.
+- `SwarmConnector.OnHandshakeFailed` is raised on both sides when no connection opens (`Timeout`). The device that answered the offer heard nothing.
+
 ## 0.3.19 (2026-12-25)
 
 Works with 0.3.0 and later. Nothing changes on the wire. The fix works from the device that has it: update every device.
