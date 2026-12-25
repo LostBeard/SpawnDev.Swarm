@@ -375,6 +375,8 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
                     // A device that already holds the one that takes the signer's rights away has no business with what that signer sends.
                     if (order[0] == stands && !stands.IsActiveOwner(dropped.Signer)) Expect(forks.Count == 0, $"{why}: RegistryForked was raised for a removed owner's registry");
                     else Expect(forks.Count == 1 && Same(forks[0].Dropped, dropped) && Same(forks[0].Kept, stands), $"{why}: RegistryForked was raised {forks.Count} times, expected once, naming the dropped one");
+                    // Handed in without a history: where the two parted is not known, and must not be guessed.
+                    if (forks.Count == 1) Expect(forks[0].LastCommonSeq == null && forks[0].WasCurrent == (order[0] == dropped), $"{why}: last common {forks[0].LastCommonSeq?.ToString() ?? "unknown"}, was current {forks[0].WasCurrent}");
                 }
             }
             var (first, second) = h.B.PublicKey.AsSpan().SequenceCompareTo(h.C.PublicKey) < 0 ? (h.B, h.C) : (h.C, h.B);
@@ -429,6 +431,8 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var lost = Same(vb.Current, b4) ? c4 : b4;
             foreach (var (forks, name) in new[] { (fb, "B"), (fc, "C") })
                 Expect(forks.Count == 1 && Same(forks[0].Dropped, lost) && Same(forks[0].Kept, vb.Current), $"one change each: {name} was told {forks.Count} times, expected once, naming the dropped one");
+            Expect(fb[0].LastCommonSeq == 3 && fc[0].LastCommonSeq == 3, $"one change each: both had 3, B was told {fb[0].LastCommonSeq?.ToString() ?? "unknown"} and C {fc[0].LastCommonSeq?.ToString() ?? "unknown"}");
+            Expect(fb[0].WasCurrent == Same(lost, b4) && fc[0].WasCurrent == Same(lost, c4), $"one change each: only the device that held the dropped one lost its own change (B {fb[0].WasCurrent}, C {fc[0].WasCurrent})");
 
             // B signed twice, C once. C learns it from B, or from the root's device, which was with B all along; everybody restarted.
             var b5 = await SignAsync(h.S, h.B, 5, h.Members.Append(phone).ToArray(), all);
@@ -450,8 +454,23 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
                 await Meet(h.C, vc, fromB ? h.B : h.S.Root, other, who);
                 Expect(Same(vc.Current, b5), $"{who}: C does not hold B's newer registry");
                 Expect(fc.Count == 1 && Same(fc[0].Dropped, c4) && Same(fc[0].Kept, b5), $"{who}: C was told {fc.Count} times that its change was dropped, expected once");
+                Expect(fc[0].LastCommonSeq == 3 && fc[0].WasCurrent, $"{who}: C was told that the last common one was {fc[0].LastCommonSeq?.ToString() ?? "unknown"} (was current: {fc[0].WasCurrent}), expected 3");
                 Expect(fo.Count == 0, $"{who}: the other side was told of a dropped change, and its own stands");
             }
+            // C's change is not the newest of the dropped line: the root signed on top of it. C must still learn that its own is gone.
+            vc = await WitnessAsync(h.S, h.R1, h.R2, h.R3, c4, await SignAsync(h.S, h.S.Root, 5, h.Members.Append(tablet).ToArray(), all));
+            fc = Forks(vc);
+            var b6 = await SignAsync(h.S, h.B, 6, h.Members.Append(phone).ToArray(), all);
+            await Meet(h.C, vc, h.B, await WitnessAsync(h.S, h.R1, h.R2, h.R3, b4, b5, b6), "C, with the root's change on top of its own, and B");
+            Expect(fc.Count == 1 && fc[0].Dropped.Seq == 5 && fc[0].WasCurrent && fc[0].LastCommonSeq == 3, $"C, under the root's change: told {fc.Count} times, last common {fc.FirstOrDefault()?.LastCommonSeq?.ToString() ?? "unknown"}, expected once and 3");
+            // A device that does not know what came between 3 and 6 on its own line cannot say where the lines parted, and says so.
+            var (r6, r7) = (await SignAsync(h.S, h.S.Root, 6, h.Members, all), await SignAsync(h.S, h.S.Root, 7, h.Members, all));
+            var gap = await WitnessAsync(h.S, h.R1, h.R2, h.R3);
+            await Meet(h.D, gap, h.S.Root, await WitnessAsync(h.S, h.R1, r6, r7), "a member at 3 and one that knows only 6 and 7");
+            var fgap = Forks(gap);
+            var (b7, b8) = (await SignAsync(h.S, h.B, 7, h.Members, all), await SignAsync(h.S, h.B, 8, h.Members, all));
+            await Meet(h.D, gap, h.B, await WitnessAsync(h.S, h.R1, h.R2, h.R3, b4, b5, b6, b7, b8), "the member with the gap and B");
+            Expect(fgap.Count == 1 && fgap[0].WasCurrent && fgap[0].LastCommonSeq == null, $"the member with the gap: told {fgap.Count} times, last common {fgap.FirstOrDefault()?.LastCommonSeq?.ToString() ?? "unknown"}, expected once and unknown");
             // Nothing was dropped when a device just fell behind.
             var behind = await WitnessAsync(h.S, h.R1, h.R2);
             var fbehind = Forks(behind);

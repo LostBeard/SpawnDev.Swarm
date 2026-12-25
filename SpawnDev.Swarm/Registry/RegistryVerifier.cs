@@ -54,10 +54,23 @@ namespace SpawnDev.Swarm.Registry
 
     /// <summary>
     /// Two owners changed the hive while they could not reach each other. Only one change can stand: <see cref="Kept"/> is in force, or leads
-    /// to what is, and <see cref="Dropped"/> is not. The owner that signed <see cref="Dropped"/>
-    /// (<see cref="SwarmRegistry.Signer"/>) has to make its change again, on top of <see cref="RegistryVerifier.Current"/>, if it is still wanted.
+    /// to what is, and <see cref="Dropped"/> is not. A change that was dropped has to be made again, on top of <see cref="RegistryVerifier.Current"/>, if it is
+    /// still wanted. <see cref="Dropped"/> is only the NEWEST registry of its line: earlier ones, of the same owner or of another one, are
+    /// dropped with it. So an owner's app that notes its own changes goes by <see cref="WasCurrent"/> and <see cref="LastCommonSeq"/>, not by
+    /// who signed <see cref="Dropped"/>.
     /// </summary>
-    public sealed record RegistryFork(SwarmRegistry Dropped, SwarmRegistry Kept);
+    /// <param name="Dropped">The newest registry of the line that was dropped.</param>
+    /// <param name="Kept">The registry that stands in its place.</param>
+    /// <param name="LastCommonSeq">
+    /// The number of the last registry both lines share: every registry of the dropped line with a higher number is dropped. Null when it is
+    /// not known for certain (the other registry came without its history: from a version before 0.3.17, or handed in by the app; or the
+    /// lines parted further back than a device remembers). Never a guess: a number too low would repeat changes that are in force.
+    /// </param>
+    /// <param name="WasCurrent">
+    /// True when this device followed the dropped line until now, so what it signed itself above <see cref="LastCommonSeq"/> is dropped. False when it
+    /// holds the kept one and only heard of the other: nothing it signed is lost.
+    /// </param>
+    public sealed record RegistryFork(SwarmRegistry Dropped, SwarmRegistry Kept, ulong? LastCommonSeq, bool WasCurrent);
 
     /// <summary>Names one registry: its number and the SHA-256 of its signed bytes. Two owners can sign the same number, not the same id.</summary>
     internal readonly record struct RegistryRef(ulong Seq, byte[] Id)
@@ -245,8 +258,9 @@ namespace SpawnDev.Swarm.Registry
 
         /// <summary>
         /// Raised when this device learns that two owners changed the hive while apart and that one change was dropped: once for each
-        /// registry dropped (not for one whose signer the kept registry removes, on a device that had the kept one first). An owner's app compares the <see cref="RegistryFork.Dropped"/> signer with its own key and tells its
-        /// person, who can make the change again. Of two registries with the same number every device keeps the same one: the one that takes
+        /// registry dropped (not for one whose signer the kept registry removes, on a device that had the kept one first). When
+        /// <see cref="RegistryFork.WasCurrent"/> is true, what this device's owner signed above <see cref="RegistryFork.LastCommonSeq"/> is no longer in
+        /// force: its app makes those changes again, or asks its person. Of two registries with the same number every device keeps the same one: the one that takes
         /// away the other's signer; else the pinned root's; else the one whose signer's key comes first. A registry with a higher number
         /// stands against one with a lower. Same rules as <see cref="Accepted"/>, and raised after it.
         /// </summary>
@@ -303,7 +317,7 @@ namespace SpawnDev.Swarm.Registry
             await _gate.WaitAsync().ConfigureAwait(false);
             try
             {
-                var before = Current;
+                var (before, mine) = (Current, History);
                 var decision = await EvaluateAsync(candidate).ConfigureAwait(false);
                 if (steps.Count > 0 && decision is RegistryDecision.SignerNotAuthorized or RegistryDecision.SignerRevoked)
                 {
@@ -320,10 +334,10 @@ namespace SpawnDev.Swarm.Registry
                 if (history != null && (history.Count == 0 || !history[^1].Is(RegistryRef.Of(candidate)))) history = null;
                 if (decision == RegistryDecision.Accepted) Adopt(candidate, history);
                 RegistryFork? fork = null;
-                if (decision == RegistryDecision.NotNewer && await IsNewRivalAsync(candidate).ConfigureAwait(false)) fork = new RegistryFork(candidate, Current!);
+                if (decision == RegistryDecision.NotNewer && await IsNewRivalAsync(candidate).ConfigureAwait(false)) fork = new RegistryFork(candidate, Current!, LastCommonSeq(mine, history), WasCurrent: false);
                 if (Current is { } current && !ReferenceEquals(current, before))
                 {
-                    if (before != null && !Follows(current, before, history)) fork = new RegistryFork(before, current);
+                    if (before != null && !Follows(current, before, history)) fork = new RegistryFork(before, current, LastCommonSeq(mine, history), WasCurrent: true);
                     Raise(Accepted, current);
                     RaiseChanged();
                     // A held takeover may be authorised now.
@@ -344,6 +358,15 @@ namespace SpawnDev.Swarm.Registry
             if (now.Seq == before.Seq) return false;
             var mine = RegistryRef.Of(before);
             return history == null || history.All(h => h.Seq != mine.Seq || h.Is(mine));
+        }
+
+        // Where two lines parted: the highest number whose registry is in both, if the next one is known in both too. Without that check a hole in
+        // what one side remembers would look like an earlier parting.
+        private static ulong? LastCommonSeq(IReadOnlyList<RegistryRef> mine, IReadOnlyList<RegistryRef>? theirs)
+        {
+            if (theirs == null) return null;
+            var last = mine.Where(m => theirs.Any(m.Is)).Select(m => (ulong?)m.Seq).Max();
+            return last != null && mine.Any(m => m.Seq == last + 1) && theirs.Any(t => t.Seq == last + 1) ? last : null;
         }
 
         // A genuine registry with Current's number that lost against it and was not seen before (remembered from here on).

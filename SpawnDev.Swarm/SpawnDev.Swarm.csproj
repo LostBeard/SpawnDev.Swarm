@@ -4,7 +4,9 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>0.3.17-local.1</Version>
+		<!-- A published app keeps only what it uses of this library. Sets IsTrimmable and turns on the trim and AOT warnings. -->
+		<IsAotCompatible>true</IsAotCompatible>
+		<Version>0.3.17-local.2</Version>
 		<PackageId>SpawnDev.Swarm</PackageId>
 		<Authors>LostBeard</Authors>
 		<Description>Membership, identity, authority and transport for a swarm of trusted devices on WebRTC. Browser and desktop .NET.</Description>
@@ -13,6 +15,7 @@
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Swarm</RepositoryUrl>
 		<!-- 0.1.0 shipped without it (nuget.org: "Readme missing"); packed from the next version on. -->
 		<PackageReadmeFile>README.md</PackageReadmeFile>
+		<PackageIcon>icon-128.png</PackageIcon>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
 	</PropertyGroup>
@@ -23,6 +26,7 @@
 
 	<ItemGroup>
 		<None Include="..\README.md" Pack="true" PackagePath="\" />
+		<None Include="Assets\icon-128.png" Pack="true" PackagePath="\" />
 	</ItemGroup>
 
 	<!-- The shared tests send hand-built service frames (forged leases) through SwarmSession.SendServiceAsync. -->
@@ -39,7 +43,7 @@
 		<ProjectReference Include="..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj" />
 	</ItemGroup>
 	<ItemGroup Condition="!Exists('$(MSBuildThisFileDirectory)..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj')">
-		<PackageReference Include="SpawnDev.RTC" Version="2.5.20" />
+		<PackageReference Include="SpawnDev.RTC" Version="2.5.21" />
 	</ItemGroup>
 
 </Project>

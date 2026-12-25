@@ -31,6 +31,7 @@ namespace SpawnDev.Swarm.Transport
         private RtcPeerConnectionRoomHandler? _handler;
         private readonly SwarmRegistrySync _sync;
         private readonly HashSet<SwarmSession> _sessions = new();
+        private readonly HashSet<SwarmSession> _unfinished = new(); // also those that are closed and still saying goodbye
         private RoomKey _room;
 
         private sealed class PeerState
@@ -254,22 +255,24 @@ namespace SpawnDev.Swarm.Transport
             // A peer older than handshake 4 is never sent a push. A connector playing an older member (the test hook) does not take
             // pushes either, exactly as a 0.3.0 build has no handler for them.
             if ((HandshakeAnnouncedVersion ?? Handshake.SwarmHello.CurrentVersion) >= SwarmRegistrySync.MinimumPeerVersion) _sync.Attach(session);
-            lock (_lock) _sessions.Add(session);
+            lock (_lock) { _sessions.Add(session); _unfinished.Add(session); }
             _ = session.Closed.ContinueWith(_ => { lock (_lock) _sessions.Remove(session); }, TaskScheduler.Default);
             // When the session ends (PeerUnresponsive, revoked, closed), end its connection too. SpawnDev.RTC's room handler
             // keeps a CONNECTED connection against duplicate offers from the same peer (RTC 2.5.1), so a dead session's
             // still-connected peer connection would otherwise block that peer from reconnecting until ICE gives up (~17.5 s).
-            _ = session.Closed.ContinueWith(_ => { try { state.Pc.Close(); } catch { } }, TaskScheduler.Default);
+            // Not before the peer has the goodbye: closing the connection would drop it, and the peer would see a lost connection.
+            _ = session.Finished.ContinueWith(_ => { try { state.Pc.Close(); } catch { } lock (_lock) _unfinished.Remove(session); }, TaskScheduler.Default);
             if (OnSession != null) await OnSession(session);
         }
 
         private int _disposed;
 
         /// <summary>
-        /// How long <see cref="DisposeAsync"/> waits after closing its sessions (each sends its goodbye) before the room handler closes
-        /// the connections. A precaution for slow links: on the test lanes' loopback the goodbye arrives without it. Default 250 ms.
+        /// How long <see cref="DisposeAsync"/> waits at most, after closing its sessions, for the peers to have their goodbyes before all
+        /// connections are closed. It goes on as soon as every peer has it, usually within one round trip. Default 2 s, in which a lost
+        /// packet is sent again once.
         /// </summary>
-        public TimeSpan GoodbyeFlush { get; init; } = TimeSpan.FromMilliseconds(250);
+        public TimeSpan GoodbyeFlush { get; init; } = TimeSpan.FromSeconds(2);
 
         /// <inheritdoc/>
         /// <remarks>Safe to call more than once (an app may dispose from its RemovedFromHive handler and again on shutdown).</remarks>
@@ -277,11 +280,13 @@ namespace SpawnDev.Swarm.Transport
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             // Close the sessions FIRST, so each peer gets a goodbye (RemoteClosed) instead of seeing the connections drop; then
-            // give the goodbyes GoodbyeFlush to leave before the room handler closes the connections.
+            // give the goodbyes GoodbyeFlush to arrive before the room handler closes the connections.
             SwarmSession[] open;
             lock (_lock) open = _sessions.Where(s => !s.Closed.IsCompleted).ToArray();
             foreach (var s in open) { try { s.Close(); } catch { } }
-            if (open.Length > 0) await Task.Delay(GoodbyeFlush);
+            Task[] goodbyes;
+            lock (_lock) goodbyes = _unfinished.Select(s => s.Finished).ToArray();
+            if (goodbyes.Length > 0) await Task.WhenAny(Task.WhenAll(goodbyes), Task.Delay(GoodbyeFlush));
             if (_client != null)
             {
                 try { await _client.AnnounceAsync(_room, new AnnounceOptions { Event = "stopped" }); } catch { }

@@ -183,8 +183,14 @@ one change is gone without a word.
 - **A higher number stands against a lower one**, as before. That a registry does not FOLLOW the one held shows in the sender's history:
   number and hash of the last 32 registries its current one follows, sent in the Rotations frame and in pushes (handshake 5). It is the sender's
   word: it decides what a person is told, never what is accepted.
-- **Told:** `RegistryForked(Dropped, Kept)`, once for each dropped registry on each device. The owner that signed `Dropped` can make the change
-  again on top of the current one. Nothing is merged by itself: whether "add the phone" still holds after the other owner's change is for a person.
+- **Told:** `RegistryForked(Dropped, Kept, LastCommonSeq, WasCurrent)`, once for each dropped registry on each device. `Dropped` is only the newest
+  of its line: two owners can have signed on the same side, so an app goes by `WasCurrent` (this device followed the dropped line) and
+  `LastCommonSeq` (Worf), not by who signed `Dropped`. What it signed itself above that number is gone, and it can make it again on top of the
+  current one. The number is the highest one in both histories, and only if the next one is known in both: with a hole in what a
+  device remembers it would come out too low, and changes that are in force would be made twice. Then it is null.
+- **Nothing is merged by the library:** whether "add the phone" still holds after the other owner's change is for the app or a person. An app that makes
+  changes again by itself checks that its key is still an owner in `Current`, makes nobody an owner whom the other line removed, and notes
+  what it still has to do before it signs (the event does not come again after a restart). Only the dropped side signs, so it ends.
 - **Not solved by the devices:** on C's side a device D is an owner that B's side never heard of, and D signs. A member on B's side with the same number
   or a higher one refuses it (it cannot tell this from a removed owner coming back) until an owner known to both sides signs.
 

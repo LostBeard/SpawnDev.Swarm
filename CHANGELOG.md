@@ -12,6 +12,12 @@ co-owners needs 0.3.17 on both sides.
   - The new device tells the owner's device when it cannot use its enrollment: `ListenAsync` then returns `PeerRejected` with the reason.
   - Pairing over your own channel (`AcceptAsync`): on success the channel stays open and is yours, as before; let the new device's side
     close first. `PairingGuest.JoinAsync` now closes the channel on every outcome but `Enrolled`.
+- **A device that closes a session or shuts down says why, also on a busy link.** The connection was closed right behind the goodbye, which
+  could drop it: the peer then saw `ConnectionLost` or `ChannelClosed` instead of `RemoteClosed`. `Closed` still completes at once;
+  the connection follows when the peer has closed its side. `SwarmConnector.GoodbyeFlush` is now the longest wait (2 s, was a fixed
+  250 ms), and `DisposeAsync` goes on as soon as every peer has its goodbye.
+- **A message that its sender cancels halfway no longer stays in the receiver's memory** until the session closes (Worf). The receiver lets
+  go of the parts when the next message comes on that channel, so it keeps at most one unfinished message per channel.
 - **A co-owner can let a new device in** (Worf). The new device knows only the hive's root from the invite, and refused a registry
   that a co-owner had signed (`SignerNotAuthorized`). A member that was away while an owner was added had the same trouble in the
   handshake. A registry now travels with the registries that prove its signer, in pairing, in the handshake and in pushes. New:
@@ -22,12 +28,17 @@ co-owners needs 0.3.17 on both sides.
   not newer, and the hive stayed split until somebody signed again; then one change was gone without a word. Now every device keeps
   the same one as soon as they meet: the one that takes away the other's signer, else the root's, else the one whose signer's key comes
   first. `RegistryVerifier.RegistryForked` tells which change was dropped, with both registries, also when one side had signed more
-  than the other. An owner's app compares `Dropped.Signer` with its own key and can make the change again.
+  than the other. `LastCommonSeq` says where the two lines parted (null when that is not known for certain) and `WasCurrent` whether this
+  device followed the dropped one: then every change its owner made above that number is gone, and the app can make it again.
 - **A restarted device forgot registries that a co-owner's co-owner had signed**, a removed device included, and went back to the last one
   the root signed until it met another member. The trust state now holds what proves the current registry. A hive with more than one owner
   gets a new format for it (`TrustStateFormatWithProof`), which older versions refuse; one with a single owner keeps the old one.
   Keep `ExportTrustState()` from pairing on: a registry signed by a co-owner cannot be verified from the root alone.
 - `SwarmRelayer` without a `SwarmRegistrySync` closed the session on a push that carried a rotation chain; it now takes every kind.
+- SpawnDev.RTC 2.5.20 -> 2.5.21: a page that stays open can go on meeting devices after 500 connections, and a published browser app no
+  longer carries the desktop WebRTC code (about 10 MB before compression). Own trim settings for it can go.
+- The library can be trimmed and compiled ahead of time: a published app keeps only what it uses of it.
+- The package has the SpawnDev icon.
 
 ## 0.3.16 (2026-12-17)
 

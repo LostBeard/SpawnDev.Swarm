@@ -17,13 +17,13 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             public async ValueTask DisposeAsync() { await A.DisposeAsync(); await B.DisposeAsync(); }
         }
 
-        private async Task<PushPair> ConnectPairAsync(Swarm s, SwarmKey a, SwarmKey b, SwarmRegistry reg, ushort? bAnnounces = null)
+        private async Task<PushPair> ConnectPairAsync(Swarm s, SwarmKey a, SwarmKey b, SwarmRegistry reg, ushort? bAnnounces = null, Action<SwarmSession>? register = null)
         {
             var va = await PairedVerifierAsync(s, reg);
             var vb = await PairedVerifierAsync(s, reg);
             var sa = new List<SwarmSession>();
             var sb = new List<SwarmSession>();
-            Func<SwarmSession, Task> Track(List<SwarmSession> list) => ses => { ses.Start(); lock (list) list.Add(ses); return Task.CompletedTask; };
+            Func<SwarmSession, Task> Track(List<SwarmSession> list) => ses => { register?.Invoke(ses); ses.Start(); lock (list) list.Add(ses); return Task.CompletedTask; };
             var ca = new SwarmConnector(Crypto, a, va, TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track(sa) };
             var cb = new SwarmConnector(Crypto, b, vb, TrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Track(sb), HandshakeAnnouncedVersion = bAnnounces };
             await ca.StartAsync();
@@ -146,6 +146,59 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             await p.A.DisposeAsync();
             var reason = await Within(Only(p.SB).Closed, 15000, "B's session to close after A shut down");
             Expect(reason == SwarmCloseReason.RemoteClosed, $"B saw {reason} ({Only(p.SB).CloseDetail}), expected RemoteClosed: A shut down without a goodbye that arrived");
+        }
+
+        /// <summary>
+        /// The goodbye arrives although a lot of data is still on its way in front of it, when the session is closed and when the whole
+        /// connector is disposed. The connection was closed at once, which discards everything the peer does not have yet, so the peer saw
+        /// a lost connection (found by reading, 2026-12-24, after the same fault in pairing).
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Connector_Close_GoodbyeArrivesBehindData()
+        {
+            foreach (var dispose in new[] { false, true })
+            {
+                var what = dispose ? "connector disposed" : "session closed";
+                var s = await NewSwarmAsync();
+                var a = await SwarmKey.GenerateAsync(Crypto);
+                var b = await SwarmKey.GenerateAsync(Crypto);
+                await using var p = await ConnectPairAsync(s, a, b, await RegistryAsync(s, 1, new[] { Member(a.PublicKey), Member(b.PublicKey) }),
+                    register: ses => ses.Register(0x166, SwarmRole.Worker, _ => Task.CompletedTask));
+                var (sa, sb) = (Only(p.SA), Only(p.SB));
+                await sa.SendAsync(0x166, new byte[1_500_000]);
+                Task? disposing = null;
+                if (dispose) disposing = p.A.DisposeAsync().AsTask(); else sa.Close();
+                Expect(sa.Closed.IsCompleted, $"{what}: Closed did not complete at once");
+                var reason = await Within(sb.Closed, 15000, $"{what}: B's session to close");
+                Expect(reason == SwarmCloseReason.RemoteClosed && sb.CloseDetail?.Contains("Local") == true, $"{what}: B saw {reason} ({sb.CloseDetail}), expected RemoteClosed with A's reason");
+                if (disposing != null) await disposing;
+                Expect(await Task.WhenAny(sa.Finished, Task.Delay(3000)) == sa.Finished, $"{what}: A kept the connection although B has closed it");
+            }
+        }
+
+        /// <summary>Both sides close at the same moment: neither waits for the other to go first, and each keeps its own reason.</summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Connector_BothClose_NeitherWaits()
+        {
+            var s = await NewSwarmAsync();
+            var a = await SwarmKey.GenerateAsync(Crypto);
+            var b = await SwarmKey.GenerateAsync(Crypto);
+            await using var p = await ConnectPairAsync(s, a, b, await RegistryAsync(s, 1, new[] { Member(a.PublicKey), Member(b.PublicKey) }));
+            var (sa, sb) = (Only(p.SA), Only(p.SB));
+            if (OperatingSystem.IsBrowser()) { sa.Close(); sb.Close(); } // one thread: nothing arrives in between
+            else
+            {
+                // Hold both goodbyes back until both sides have closed, or the first one arrives before the second side closes.
+                lock (sa.ControlWireLock) lock (sb.ControlWireLock)
+                {
+                    _ = Task.Run(sa.Close); _ = Task.Run(sb.Close);
+                    Expect(SpinWait.SpinUntil(() => sa.Closed.IsCompleted && sb.Closed.IsCompleted, 5000), "the two sessions did not close");
+                }
+            }
+            var both = Task.WhenAll(sa.Finished, sb.Finished);
+            Expect(await Task.WhenAny(both, Task.Delay(3000)) == both, $"after 3 s A finished: {sa.Finished.IsCompleted}, B finished: {sb.Finished.IsCompleted}; each waited for the other");
+            Expect(await sa.Closed == SwarmCloseReason.Local && await sb.Closed == SwarmCloseReason.Local && sa.CloseDetail == null && sb.CloseDetail == null,
+                $"A: {await sa.Closed} ({sa.CloseDetail}), B: {await sb.Closed} ({sb.CloseDetail}); expected Local without a detail");
         }
 
         /// <summary>A peer that announced handshake 3 (a 0.3.0 member) is never sent a push: its session stays open (no UnknownType close).</summary>

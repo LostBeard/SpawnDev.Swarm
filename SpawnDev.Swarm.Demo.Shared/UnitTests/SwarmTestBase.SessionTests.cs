@@ -407,6 +407,63 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// A message whose sender cancels halfway does not stay in the receiver's memory (Worf, 2026-12-24): what comes next on the channel, small
+        /// or in parts itself, takes its place. The sender is halfway for certain: the receiver's window is smaller than the message and its
+        /// handler is held, so the send runs out of credit in the middle.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Session_CancelledMessage_IsLetGo()
+        {
+            using var p = await ConnectSessionsAsync(windowB: SwarmSession.InitialCreditFrames);
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var small = 0;
+            byte[]? big = null;
+            p.B.Register(0x164, SwarmRole.Worker, async _ => { await gate.Task; Interlocked.Increment(ref small); });
+            p.B.Register(0x165, SwarmRole.Worker, m => { Volatile.Write(ref big, m.Payload); return Task.CompletedTask; });
+            p.A.Start(); p.B.Start();
+            async Task Until(Func<bool> done, string what)
+            {
+                for (var waited = 0; !done(); waited += 20)
+                {
+                    Expect(!p.B.Closed.IsCompleted, $"B closed while waiting for {what}: {(p.B.Closed.IsCompleted ? p.B.Closed.Result : default)}");
+                    if (waited > 30_000) throw new Exception($"timed out waiting for {what}");
+                    await Task.Delay(20);
+                }
+            }
+            var payload = new byte[4 * 1024 * 1024];   // ~65 fragments, twice the window
+            new Random(7).NextBytes(payload);
+            foreach (var nextIsBig in new[] { false, true })
+            {
+                gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var before = Volatile.Read(ref small);
+                await p.A.SendAsync(0x164, new byte[] { 1 }, SwarmChannelKind.Bulk);   // holds B's bulk channel
+                using var cancel = new CancellationTokenSource();
+                var send = p.A.SendAsync(0x165, payload, SwarmChannelKind.Bulk, cancel.Token);
+                await Until(() => p.A.SendCreditLeft(SwarmChannelKind.Bulk) == 0, "the send to run out of credit");
+                Expect(!send.IsCompleted, "the send ended before it was cancelled");
+                cancel.Cancel();
+                try { await send; throw new Exception("the cancelled send completed"); } catch (OperationCanceledException) { }
+                gate.TrySetResult();
+                await Until(() => p.B.UnfinishedBytes(SwarmChannelKind.Bulk) > 0, "the parts that were sent");
+
+                if (nextIsBig)
+                {
+                    await p.A.SendAsync(0x165, payload, SwarmChannelKind.Bulk);
+                    await Until(() => Volatile.Read(ref big) != null, "the 4 MiB message after a cancelled one");
+                    Expect(big!.AsSpan().SequenceEqual(payload), "the 4 MiB message after a cancelled one arrived altered");
+                }
+                else
+                {
+                    await p.A.SendAsync(0x164, new byte[] { 2 }, SwarmChannelKind.Bulk);
+                    await Until(() => Volatile.Read(ref small) == before + 2, "the small message after a cancelled one");
+                    Expect(Volatile.Read(ref big) == null, "the cancelled message was delivered");
+                }
+                var kept = p.B.UnfinishedBytes(SwarmChannelKind.Bulk);
+                Expect(kept == 0, $"{kept} bytes of the cancelled message are still kept");
+            }
+        }
+
+        /// <summary>
         /// With a small high-water mark, rapid sends never push a channel's buffered amount past the mark by more than one
         /// message: SendAsync waits for the channel to drain instead of letting the buffer grow.
         /// </summary>

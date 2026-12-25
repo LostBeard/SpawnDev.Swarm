@@ -194,13 +194,18 @@ namespace SpawnDev.Swarm.Transport
         private readonly SemaphoreSlim[] _sendLocks = { new(1, 1), new(1, 1) };
         private readonly Dictionary<ushort, (SwarmRole MinRole, Func<SwarmMessage, Task> Handler)> _handlers = new();
         private readonly RegistryVerifier _verifier;
-        // One bounded queue, one reassembly table and one dispatch loop PER CHANNEL: a slow bulk handler (a consumer that
+        // One bounded queue, one message being put together and one dispatch loop PER CHANNEL: a slow bulk handler (a consumer that
         // applies backpressure by handling frames synchronously) never holds up a control message such as a Cancel.
         private readonly Channel<byte[]>[] _inboxes = new Channel<byte[]>[2];
-        private readonly Dictionary<string, Reassembly>[] _reassembly = { new(), new() };
+        // One per channel: a sender finishes a message, or gives it up (its caller cancelled), before it starts the next one on that channel. So
+        // whatever comes next with another MsgId means that the rest will not come, and the parts kept for it can go.
+        private readonly Reassembly?[] _reassembly = new Reassembly?[2];
+        internal long UnfinishedBytes(SwarmChannelKind channel) => _reassembly[(int)channel]?.Length ?? 0; // tests
+        internal long SendCreditLeft(SwarmChannelKind channel) => Interlocked.Read(ref _sendCredit[(int)channel]); // tests
         // Sending: Seq assignment and dc.Send happen under the channel's wire lock, so a credit frame sent from the receive
         // side never interleaves with them. Credit the peer has granted us, and a signal replaced on every grant.
         private readonly object[] _wireLocks = { new(), new() };
+        internal object ControlWireLock => _wireLocks[0]; // tests: while it is held, no control message leaves
         private readonly long[] _sendCredit = { InitialCreditFrames, InitialCreditFrames };
         private readonly TaskCompletionSource[] _creditSignal = { new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously) };
         // Receiving: credit processed but not yet returned (touched only by that channel's pump).
@@ -208,7 +213,7 @@ namespace SpawnDev.Swarm.Transport
         private readonly TaskCompletionSource<SwarmCloseReason> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Task? _pump;
 
-        private sealed class Reassembly { public required ushort Type; public required uint Count; public uint Next; public required MemoryStream Data; }
+        private sealed class Reassembly { public required string Key; public required ushort Type; public required uint Count; public uint Next; public MemoryStream Data = new(); public long Length => Data.Length; }
 
         /// <summary>The authenticated peer's device key.</summary>
         public byte[] PeerDevicePublicKey { get; }
@@ -221,6 +226,14 @@ namespace SpawnDev.Swarm.Transport
 
         /// <summary>Completes with the reason when the session closes.</summary>
         public Task<SwarmCloseReason> Closed => _closed.Task;
+
+        /// <summary>
+        /// Completes after <see cref="Closed"/>, once the connection can be closed: the peer has the goodbye, or there was none to send, or the
+        /// peer has not taken it in time. Closing a connection discards what the peer has not received yet, the goodbye included.
+        /// </summary>
+        internal Task Finished => _finished.Task;
+        private readonly TaskCompletionSource _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _peerSaidGoodbye = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         /// <summary>Detail for the close, when there is any (for <see cref="SwarmCloseReason.HandlerFailed"/>, the exception).</summary>
         public string? CloseDetail { get; private set; }
@@ -289,7 +302,8 @@ namespace SpawnDev.Swarm.Transport
         /// range but has no handler is DROPPED and counted in <see cref="IgnoredMessages"/>, instead of closing the session, so a newer
         /// peer can add message types an older one does not know. The sender must still be a current member. Registered types in the
         /// range behave as usual; unknown types outside every reserved range still close the session. Call before <see cref="Start"/>.
-        /// Each consumer reserves its own range (SpawnDev.AI 0x100-0x1FF, SpawnGen 0x200-0x2FF, SpawnDev.Hive 0x400-0x4FF).
+        /// Each consumer reserves its own range: SpawnDev.AI 0x100-0x1FF, SpawnGen 0x200-0x2FF, Swarm's benches and demos
+        /// 0x300-0x3FF, SpawnDev.Hive 0x400-0x4FF, BrainSpawn 0x500-0x5FF. An app of your own is free to use any that its hive does not.
         /// </summary>
         public void ReserveRange(ushort first, ushort last)
         {
@@ -534,6 +548,8 @@ namespace SpawnDev.Swarm.Transport
                     if (id.Length != 16 || seq != 0) throw new CanonicalFormatException("Bad close frame.");
                 }
                 catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); return; }
+                _peerSaidGoodbye.TrySetResult();
+                if (_closed.Task.IsCompleted) return; // both sides closed: this one keeps its own reason
                 CloseDetail = $"peer closed: {(Enum.IsDefined(typeof(SwarmCloseReason), (int)why) ? ((SwarmCloseReason)why).ToString() : why.ToString())}";
                 Close(SwarmCloseReason.RemoteClosed);
                 return;
@@ -584,6 +600,7 @@ namespace SpawnDev.Swarm.Transport
                         if (complete == null) { ReturnCredit(channel); continue; }
                         type = realType; payload = complete;
                     }
+                    else _reassembly[(int)channel] = null;
 
                     if (!await DispatchAsync(new SwarmMessage(type, msgId, seq, channel, payload))) return;
                     // The handler has returned: only now does this frame's credit go back to the sender.
@@ -600,21 +617,20 @@ namespace SpawnDev.Swarm.Transport
             try { var r = new CanonicalReader(body, maxLength: MaxFragmentBytes); innerType = r.U16(); index = r.U32(); count = r.U32(); part = r.Bytes(); r.End(); }
             catch (CanonicalFormatException) { Close(SwarmCloseReason.Malformed); return false; }
 
-            var table = _reassembly[(int)channel];
             var key = Convert.ToHexString(msgId);
-            if (!table.TryGetValue(key, out var asm))
+            var asm = _reassembly[(int)channel];
+            if (asm?.Key != key)
             {
                 if (index != 0 || count < 2 || (long)count * (MaxFragmentBytes - 128) > (long)MaxMessageBytes + MaxFragmentBytes) { Close(SwarmCloseReason.Malformed); return false; }
-                asm = new Reassembly { Type = innerType, Count = count, Data = new MemoryStream() };
-                table[key] = asm;
+                _reassembly[(int)channel] = asm = new Reassembly { Key = key, Type = innerType, Count = count };
             }
             // Fragments of one message arrive in order on one ordered channel; anything else is malformed.
-            if (index != asm.Next || count != asm.Count || innerType != asm.Type) { Close(SwarmCloseReason.Malformed); return false; }
+            if (index != asm!.Next || count != asm.Count || innerType != asm.Type) { Close(SwarmCloseReason.Malformed); return false; }
             if (asm.Data.Length + part.Length > MaxMessageBytes) { Close(SwarmCloseReason.Overrun); return false; }
             asm.Data.Write(part);
             asm.Next++;
             if (asm.Next < asm.Count) return true;
-            table.Remove(key);
+            _reassembly[(int)channel] = null;
             complete = asm.Data.ToArray();
             type = asm.Type;
             return true;
@@ -688,7 +704,7 @@ namespace SpawnDev.Swarm.Transport
             try { _channels[1].Close(); } catch { }
         }
 
-        /// <summary>Closes the session and both channels.</summary>
+        /// <summary>Closes the session at once; both channels follow when the peer has the goodbye, after 5 s at most on a link that moves.</summary>
         public void Close() => Close(SwarmCloseReason.Local);
 
         private void Close(SwarmCloseReason reason)
@@ -697,18 +713,28 @@ namespace SpawnDev.Swarm.Transport
             _stopping.TrySetResult();
             _pc.OnConnectionStateChange -= OnConnectionState;
             // Tell the peer, unless it already knows or cannot hear: its own goodbye, a dead connection, or a closed channel.
+            var told = false;
             if (reason is not (SwarmCloseReason.RemoteClosed or SwarmCloseReason.ConnectionLost or SwarmCloseReason.ChannelClosed or SwarmCloseReason.PeerUnresponsive))
             {
                 var bye = new CanonicalWriter().U16(TypeClose).Bytes(new byte[16]).U64(0).Bytes(new CanonicalWriter().U16((ushort)reason).ToArray()).ToArray();
                 lock (_wireLocks[0])
                 {
-                    try { if (_channels[0].ReadyState == "open") _channels[0].Send(bye); } catch { }
+                    try { if (_channels[0].ReadyState == "open") { _channels[0].Send(bye); told = true; } } catch { }
                 }
             }
             foreach (var inbox in _inboxes) inbox?.Writer.TryComplete();
             // Wake a sender waiting for credit (it sees the close).
             foreach (var s in _creditSignal) s.TrySetResult();
+            _ = FinishAsync(told);
+        }
+
+        // The peer closes when it has read the goodbye, so it goes first (see RtcSwarmControlChannel). When both sides close at once, neither
+        // would: then the peer's goodbye is the sign that it needs nothing more from here.
+        private async Task FinishAsync(bool told)
+        {
+            try { if (told) await _controlWrapper.WaitForPeerAsync(_peerSaidGoodbye.Task); } catch { }
             foreach (var ch in _channels) { try { ch.Close(); } catch { } }
+            _finished.TrySetResult();
         }
 
         /// <inheritdoc/>
