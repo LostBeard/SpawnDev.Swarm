@@ -1,8 +1,16 @@
 # Changelog
 
-## 0.3.18 (unreleased)
+## 0.3.18 (2026-12-25)
 
-Works with 0.3.0 and later. Nothing changes on the wire.
+**A hive with more than one owner should update: security.** Up to 0.3.16 the removal of a device could fail without a word:
+
+- An owner's device that was lost or stolen could keep itself in the hive, by signing a registry with the same number before the one that removed it.
+- When an owner that the hive's first owner had not named itself had removed a device, another device could go back to an older registry after a restart, in which the
+  removed one was still a member, until it met another member.
+
+Both are fixed by the changes under 0.3.17, which was not released on its own. A hive with a single owner is not affected.
+
+Works with 0.3.0 and later. Nothing changes on the wire since 0.3.17.
 
 - **In a browser, a payload can stay in JavaScript** (asked for by Worf, for pictures and sounds between a phone and a PC). Until now every message
   was copied into .NET's memory and back. `SwarmSession.SendAsync(type, Uint8Array, channel)` sends from JavaScript's memory;
@@ -20,7 +28,7 @@ Works with 0.3.0 and later. Nothing changes on the wire.
   - A device no longer passes its own dropped registry on as one that the current registry follows.
   - While something is unsettled the trust state has format 3 (`TrustStateFormatUnsettled`), which an older version refuses to restore.
 
-## 0.3.17 (unreleased)
+## 0.3.17 (not released on its own: part of 0.3.18)
 
 Works with 0.3.0 and later. The handshake version goes from 4 to 5; an older member gets the messages it knows, so what is new below for
 co-owners needs 0.3.17 on both sides.
