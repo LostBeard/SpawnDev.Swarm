@@ -203,6 +203,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             await ExpectRotation(v, await RootRotation.CreateTakeoverAsync(h.C, h.S.HiveId, h.S.Root.PublicKey, 1, 3), RegistryDecision.Accepted, "C takes over");
             Expect(v.CanIntroduceDevices(h.C.PublicKey), "the new root cannot invite");
             Expect(!v.CanIntroduceDevices(h.B.PublicKey) && !v.CanIntroduceDevices(h.S.Root.PublicKey), "B, or the old root, can invite before the new root signed");
+            Expect(v.WhyNotIntroduce(h.S.Root.PublicKey)?.Contains("another owner took over") == true, $"the old root is told: {v.WhyNotIntroduce(h.S.Root.PublicKey)}");
             Exception? refused = null;
             try { host.CreateInvite(TimeSpan.FromMinutes(5)); } catch (InvalidOperationException ex) { refused = ex; }
             Expect(refused != null, "B made an invite no device can use");
@@ -213,7 +214,6 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             Expect(v.Current?.Seq == 4 && Seqs(v.CurrentProof) == "3", $"after a restart: registry {v.Current?.Seq}, proof {Seqs(v.CurrentProof)}; expected 4 and 3");
             Expect(!v.CanIntroduceDevices(h.B.PublicKey), "B can invite after a restart, before the new root signed");
             Expect(v.WhyNotIntroduce(h.B.PublicKey)?.Contains("root has changed") == true, $"B is told: {v.WhyNotIntroduce(h.B.PublicKey)}");
-            Expect(v.WhyNotIntroduce(h.S.Root.PublicKey)?.Contains("another owner took over") == true, $"the old root is told: {v.WhyNotIntroduce(h.S.Root.PublicKey)}");
             Expect(await new RegistryVerifier(Crypto, h.S.HiveId, h.C.PublicKey).AcceptAsync(r4.ToWire(), Proof(v)) == RegistryDecision.SignerNotAuthorized, "a device that pins the new root took B's registry with nothing from that root");
             var r5 = await SignAsync(h.S, h.C, 5, h.Members, new[] { Owner(h.B), Owner(h.C) });
             await ExpectDecision(v, r5.ToWire(), RegistryDecision.Accepted, "the new root signs");
