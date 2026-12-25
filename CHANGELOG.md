@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.20 (not released)
+## 0.3.20 (2026-12-25)
 
 Works with 0.3.0 and later. Nothing changes on the wire.
 
