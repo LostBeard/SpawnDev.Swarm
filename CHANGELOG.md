@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.21 (2026-12-27)
+
+Works with 0.3.0 and later. Nothing changes on the wire.
+
+- **Fix (desktop, SpawnDev.RTC 2.5.24): connections on a busy computer lost packets and sometimes ended as `PeerUnresponsive`.** 440 runs of two devices
+  that connect and talk, ten at a time, on a busy PC: no connection ended and no gap from a lost packet. With 0.3.20, 22 of 400 runs had such gaps, 1,017 in all.
+- **Fix (desktop): a device no longer keeps a thread for every peer that left.**
+- SpawnDev.SpawnJS.Cryptography 2.2.1 -> 2.2.3.
+
 ## 0.3.20 (2026-12-25)
 
 Works with 0.3.0 and later. Nothing changes on the wire.
