@@ -6,6 +6,7 @@ or before that may be missing: add them when they turn up. The technical plan is
 
 | Date | Wish | State |
 |---|---|---|
+| 12-28 | **Current priority: BrainSpawn and the stack it runs on, then SpawnGen.** "UI, ML, P2P, it has to be professional and jaw droppingly powerful"; best performance, second only to quality; nothing sloppy; no Python, no native dependencies such as llama.cpp | **Open, comes first** |
 | 12-13 | Fix the security advisory (CVE-2026-136568) | Done, 0.3.12 |
 | 12-14 | Test peer to peer connections with BrowserStack: devices that are not on our network | Done, 0.3.13: direct from our network, by TURN between two BrowserStack machines |
 | 12-24 | Every SpawnDev package on nuget.org carries the SpawnDev icon (the current one is in SpawnDev.ILGPU) | Done |
