@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.22 (unreleased)
+## 0.3.22 (2026-12-28)
 
 Works with 0.3.0 and later. Nothing changes on the wire.
 
@@ -10,7 +10,8 @@ Works with 0.3.0 and later. Nothing changes on the wire.
   most one every 5 s. It works when one of the two has this version.
 - **A page that was busy for more than 6 s no longer takes its peers for dead.** Its heartbeat timer could run before the messages that had
   arrived meanwhile, and it closed connections that were fine. After a stall of its own a device takes in what is waiting before it judges.
-- Desktop: SpawnDev.RTC 2.5.25, data channels use the line (many times faster over Wi-Fi) and recover from lost packets sooner.
+- **Security (desktop, SpawnDev.RTC 2.5.25): one malformed acknowledgement from a connected peer could stop a data channel connection for good, with one processor core at full load.**
+- Desktop: data channels use the line (many times faster over Wi-Fi) and recover from lost packets sooner.
 
 ## 0.3.21 (2026-12-27)
 
