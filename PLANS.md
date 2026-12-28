@@ -1,0 +1,11 @@
+# SpawnDev.Swarm: plans
+
+What TJ asked for, with date and state. Read it at the start of a session, add a new wish the same day (also small ones and "not now"), go through it before each release.
+Collected on 2026-12-28 from TJ's messages on this PC since 2026-11-27 and from the exported sessions in `_sessions` (from 2026-09-08). Wishes given on another PC
+or before that may be missing: add them when they turn up. The technical plan is `Plans/PLAN-Swarm.md`.
+
+| Date | Wish | State |
+|---|---|---|
+| 12-13 | Fix the security advisory (CVE-2026-136568) | Done, 0.3.12 |
+| 12-14 | Test peer to peer connections with BrowserStack: devices that are not on our network | Done, 0.3.13: direct from our network, by TURN between two BrowserStack machines |
+| 12-24 | Every SpawnDev package on nuget.org carries the SpawnDev icon (the current one is in SpawnDev.ILGPU) | Done |
