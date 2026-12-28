@@ -36,7 +36,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         /// Connects two peer connections with swarm-ctl and swarm-bulk, wraps each channel the moment it opens, runs the
         /// handshake on swarm-ctl, and creates (not starts) a session on each side.
         /// </summary>
-        private async Task<SessionPair> ConnectSessionsAsync(SwarmRole roleA = SwarmRole.Worker, SwarmRole roleB = SwarmRole.Worker, long? highWaterA = null, int? windowB = null)
+        private async Task<SessionPair> ConnectSessionsAsync(SwarmRole roleA = SwarmRole.Worker, SwarmRole roleB = SwarmRole.Worker, long? highWaterA = null, int? windowB = null, TimeProvider? clockB = null)
         {
             var s = await NewSwarmAsync();
             var a = await SwarmKey.GenerateAsync(Crypto);
@@ -46,7 +46,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var vb = await PairedVerifierAsync(s, reg);
             var l = await SwarmLink.ConnectAsync(Crypto, a, va, b, vb, e => e.Name == "A"
                 ? (highWaterA is long hw ? new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk) { HighWaterBytes = hw } : new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk))
-                : (windowB is int w ? new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk) { ReceiveWindowFrames = w } : new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk)));
+                : (windowB is int w ? new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk) { ReceiveWindowFrames = w } : new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk) { TimeProvider = clockB ?? TimeProvider.System }));
             return new SessionPair
             {
                 PcA = l.PcA, PcB = l.PcB, CtlA = l.CtlA, BulkA = l.BulkA, A = l.A, B = l.B,

@@ -547,14 +547,20 @@ namespace SpawnDev.Swarm.Transport
         private async Task HeartbeatLoopAsync()
         {
             var silence = HeartbeatInterval * MissedBeatsBeforeClose;
+            long stalledSince = -1; // the last sign of life before a stall of this device
             while (!_closed.Task.IsCompleted)
             {
+                var began = TimeProvider.GetTimestamp();
                 await Task.WhenAny(Task.Delay(HeartbeatInterval, TimeProvider), _closed.Task);
                 if (_closed.Task.IsCompleted) return;
                 if (ThrowInHeartbeatForTest) throw new InvalidOperationException("test: heartbeat loop failure");
                 if (!SuppressHeartbeat && !SuppressHeartbeatTimer) SendHeartbeat(echo: false);
-                if (TimeProvider.GetElapsedTime(Volatile.Read(ref _lastHeard)) > silence)
+                var heard = Volatile.Read(ref _lastHeard);
+                if (TimeProvider.GetElapsedTime(heard) > silence)
                 {
+                    // This device stood still itself (a page busy with other work): what the peer sent meanwhile is waiting. One more round
+                    // to take it in, and only one, for a timer that is always late must not keep a dead peer.
+                    if (heard != stalledSince && TimeProvider.GetElapsedTime(began) > HeartbeatInterval * 2) { stalledSince = heard; continue; }
                     CloseDetail = $"nothing from the peer for {silence.TotalMilliseconds:0} ms";
                     Close(SwarmCloseReason.PeerUnresponsive);
                     return;

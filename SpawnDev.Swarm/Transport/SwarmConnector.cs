@@ -281,7 +281,11 @@ namespace SpawnDev.Swarm.Transport
             // pushes either, exactly as a 0.3.0 build has no handler for them.
             if ((HandshakeAnnouncedVersion ?? Handshake.SwarmHello.CurrentVersion) >= SwarmRegistrySync.MinimumPeerVersion) _sync.Attach(session);
             lock (_lock) { _sessions.Add(session); _unfinished.Add(session); }
-            _ = session.Closed.ContinueWith(_ => { lock (_lock) _sessions.Remove(session); }, TaskScheduler.Default);
+            _ = session.Closed.ContinueWith(t =>
+            {
+                lock (_lock) _sessions.Remove(session);
+                if (t.Result is SwarmCloseReason.ChannelClosed or SwarmCloseReason.ConnectionLost or SwarmCloseReason.PeerUnresponsive) _ = FindAgainAsync(session.PeerDevicePublicKey);
+            }, TaskScheduler.Default);
             // When the session ends (PeerUnresponsive, revoked, closed), end its connection too. SpawnDev.RTC's room handler
             // keeps a CONNECTED connection against duplicate offers from the same peer (RTC 2.5.1), so a dead session's
             // still-connected peer connection would otherwise block that peer from reconnecting until ICE gives up (~17.5 s).
@@ -303,6 +307,48 @@ namespace SpawnDev.Swarm.Transport
             if (OnSession != null) await OnSession(session);
         }
 
+        // When to announce after a connection was lost: when both sides saw it; when the peer noticed it by its own silence limit (6 s); and
+        // when ICE has given up on a network that went away.
+        private static readonly TimeSpan[] FindAgainAfter = { TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(25) };
+        // One announce serves every peer that was lost, and makes NumWant new connections.
+        private static readonly TimeSpan FindAgainPause = TimeSpan.FromSeconds(5);
+        private long _announcedAt = long.MinValue / 2; // Environment.TickCount64
+        private readonly CancellationTokenSource _ended = new();
+
+        // A peer that was lost without a goodbye may well be alive: a busy page, a network that changed. Both would wait for the tracker's next
+        // regular announce, up to 120 s on the hub.
+        private async Task FindAgainAsync(byte[] peer)
+        {
+            var client = _client;
+            if (client == null) return;
+            var lostAt = Environment.TickCount64;
+            try
+            {
+                foreach (var after in FindAgainAfter)
+                {
+                    // Not at the same moment as the peer, or the offers cross.
+                    var due = lostAt + (long)after.TotalMilliseconds + Random.Shared.Next(500);
+                    while (true)
+                    {
+                        long wait;
+                        lock (_lock)
+                        {
+                            var now = Environment.TickCount64;
+                            if (_sessions.Any(s => s.PeerDevicePublicKey.AsSpan().SequenceEqual(peer))) return;
+                            if (_verifier.Current is not { } reg || !reg.HasRole(peer, SwarmRole.Worker) || !reg.HasRole(_deviceKey.PublicKey, SwarmRole.Worker)) return;
+                            if (_announcedAt >= due) break; // for another peer
+                            wait = Math.Max(due, _announcedAt + (long)FindAgainPause.TotalMilliseconds) - now;
+                            if (wait <= 0) _announcedAt = now;
+                        }
+                        if (wait > 0) { await Task.Delay(TimeSpan.FromMilliseconds(wait), _ended.Token); continue; }
+                        await client.AnnounceAsync(_room, new AnnounceOptions { NumWant = NumWant }, _ended.Token);
+                        break;
+                    }
+                }
+            }
+            catch { } // the connector has ended, or the tracker is away: its client announces when it is back
+        }
+
         private int _disposed;
 
         /// <summary>
@@ -317,6 +363,7 @@ namespace SpawnDev.Swarm.Transport
         public async ValueTask DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            _ended.Cancel();
             // Close the sessions FIRST, so each peer gets a goodbye (RemoteClosed) instead of seeing the connections drop; then
             // give the goodbyes GoodbyeFlush to arrive before the room handler closes the connections.
             SwarmSession[] open;

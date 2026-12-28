@@ -120,6 +120,8 @@ namespace PlaywrightMultiTest
                 TurnServer.Start();
                 // A second tracker that offers no TURN (UseTrackerTurn must warn and connect without it).
                 app.UseRtcSignaling("/announce-noturn", new SpawnDev.RTC.Server.TrackerServerOptions { AnnounceIntervalSeconds = 5 });
+                // A third one whose regular announces are too far apart to help a test (a lost session has to come back without them).
+                app.UseRtcSignaling("/announce-slow", new SpawnDev.RTC.Server.TrackerServerOptions { AnnounceIntervalSeconds = 600 });
 
                 // Bench.HiddenTabTimers: the bench page posts its device public key (hex) and gets back what it needs to join.
                 // 404 unless a bench has set BenchEnroll.
