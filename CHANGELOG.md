@@ -2,6 +2,9 @@
 
 ## 0.3.25 (not released)
 
+Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.27 -> 2.5.28:
+
+- **An iPhone connects without waiting 25 seconds first.** It needed 26 or 51 seconds.
 - **Devices find each other again within seconds after the tracker was away.** A lost device was searched for only in the first 25 s. When the tracker was away
   for longer, as at a restart of the hub, and the first connection after it failed, the next attempt came with the regular announce, up to two minutes later.
 

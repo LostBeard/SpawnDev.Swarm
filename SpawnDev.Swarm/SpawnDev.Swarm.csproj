@@ -10,7 +10,7 @@
 		<PackageId>SpawnDev.Swarm</PackageId>
 		<Authors>LostBeard</Authors>
 		<Description>Membership, identity, authority and transport for a swarm of trusted devices on WebRTC. Browser and desktop .NET.</Description>
-		<PackageReleaseNotes>v0.3.24: security (desktop): a TURN server that ends its TCP connection, or many empty UDP packets, can no longer end the process with a stack overflow (SpawnDev.RTC 2.5.27). Full history: CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v0.3.25: an iPhone connects without waiting 25 seconds first (SpawnDev.RTC 2.5.28); devices find each other again within seconds after the tracker was away. Full history: CHANGELOG.md.</PackageReleaseNotes>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Swarm</RepositoryUrl>
 		<!-- 0.1.0 shipped without it (nuget.org: "Readme missing"); packed from the next version on. -->
@@ -43,7 +43,7 @@
 		<ProjectReference Include="..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj" />
 	</ItemGroup>
 	<ItemGroup Condition="!Exists('$(MSBuildThisFileDirectory)..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj')">
-		<PackageReference Include="SpawnDev.RTC" Version="2.5.27" />
+		<PackageReference Include="SpawnDev.RTC" Version="2.5.28-local.1" />
 	</ItemGroup>
 
 </Project>
