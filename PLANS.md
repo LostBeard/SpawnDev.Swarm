@@ -11,3 +11,4 @@ or before that may be missing: add them when they turn up. The technical plan is
 | 12-14 | Test peer to peer connections with BrowserStack: devices that are not on our network | Done, 0.3.13: direct from our network, by TURN between two BrowserStack machines |
 | 12-24 | Every SpawnDev package on nuget.org carries the SpawnDev icon (the current one is in SpawnDev.ILGPU) | Done |
 | 12-28 | Keep the stats of every test run, so that drift in speed shows: "that is how we know when we are making things worse or better" (passed on by Worf) | Goes on: total and counts were kept, the times of the single tests since 12-28 (`_TestStats/durations`) |
+| 12-29 | Fewer releases per day (Hive had four in 24 hours): fixes and features go into the library, then ONE release; what is known to belong in a version goes in before it is out, not into a next one. "Sometimes there is a good reason" | Goes on. 0.3.26 waits for the same list as Hive 0.3.18 (see its PLANS.md) |
