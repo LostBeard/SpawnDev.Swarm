@@ -179,6 +179,7 @@ namespace SpawnDev.Swarm.Transport
             if (UseTrackerTurn) _handler.ConfigProvider = () => TrackerTurn.Merge(_config, _client?.TurnCredentials);
             _client = new TrackerSignalingClient(_trackerUrl, RandomNumberGenerator.GetBytes(20), ConfigureSocket);
             _client.Subscribe(_room, _handler);
+            _client.OnConnected += OnTrackerConnected;
             if (UseTrackerTurn)
             {
                 await TrackerTurn.PrepareAsync(_client, _room, w => TurnWarning?.Invoke(w), cancellationToken);
@@ -280,11 +281,11 @@ namespace SpawnDev.Swarm.Transport
             // A peer older than handshake 4 is never sent a push. A connector playing an older member (the test hook) does not take
             // pushes either, exactly as a 0.3.0 build has no handler for them.
             if ((HandshakeAnnouncedVersion ?? Handshake.SwarmHello.CurrentVersion) >= SwarmRegistrySync.MinimumPeerVersion) _sync.Attach(session);
-            lock (_lock) { _sessions.Add(session); _unfinished.Add(session); }
+            lock (_lock) { _sessions.Add(session); _unfinished.Add(session); _lost.Remove(Convert.ToHexString(session.PeerDevicePublicKey)); }
             _ = session.Closed.ContinueWith(t =>
             {
                 lock (_lock) _sessions.Remove(session);
-                if (t.Result is SwarmCloseReason.ChannelClosed or SwarmCloseReason.ConnectionLost or SwarmCloseReason.PeerUnresponsive) _ = FindAgainAsync(session.PeerDevicePublicKey);
+                if (t.Result is SwarmCloseReason.ChannelClosed or SwarmCloseReason.ConnectionLost or SwarmCloseReason.PeerUnresponsive) FindAgain(session.PeerDevicePublicKey);
             }, TaskScheduler.Default);
             // When the session ends (PeerUnresponsive, revoked, closed), end its connection too. SpawnDev.RTC's room handler
             // keeps a CONNECTED connection against duplicate offers from the same peer (RTC 2.5.1), so a dead session's
@@ -309,22 +310,41 @@ namespace SpawnDev.Swarm.Transport
 
         // When to announce after a connection was lost: when both sides saw it; when the peer noticed it by its own silence limit (6 s); and
         // when ICE has given up on a network that went away.
-        private static readonly TimeSpan[] FindAgainAfter = { TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(25) };
+        internal TimeSpan[] FindAgainAfter { get; init; } = { TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(25) };
         // One announce serves every peer that was lost, and makes NumWant new connections.
-        private static readonly TimeSpan FindAgainPause = TimeSpan.FromSeconds(5);
+        internal TimeSpan FindAgainPause { get; init; } = TimeSpan.FromSeconds(5);
         private long _announcedAt = long.MinValue / 2; // Environment.TickCount64
         private readonly CancellationTokenSource _ended = new();
+        // The peers that were lost and are not back, with the number of the search that is theirs: a newer one ends the one before.
+        private readonly Dictionary<string, (byte[] Peer, int Search)> _lost = new();
+        private int _searches;
+
+        private void FindAgain(byte[] peer, bool trackerIsBack = false)
+        {
+            int search;
+            lock (_lock) _lost[Convert.ToHexString(peer)] = (peer, search = ++_searches);
+            _ = FindAgainAsync(peer, search, trackerIsBack);
+        }
+
+        // A tracker that was away for longer than a search lasts (a hub that restarts) took every attempt with it. The client announces once when it
+        // is back, and if that connection fails, the next chance would be the regular announce (2026-12-28: a phone waited 164 and 280 s).
+        private void OnTrackerConnected()
+        {
+            byte[][] lost;
+            lock (_lock) lost = _lost.Values.Select(l => l.Peer).ToArray();
+            foreach (var peer in lost) FindAgain(peer, trackerIsBack: true);
+        }
 
         // A peer that was lost without a goodbye may well be alive: a busy page, a network that changed. Both would wait for the tracker's next
         // regular announce, up to 120 s on the hub.
-        private async Task FindAgainAsync(byte[] peer)
+        private async Task FindAgainAsync(byte[] peer, int search, bool trackerIsBack)
         {
             var client = _client;
             if (client == null) return;
             var lostAt = Environment.TickCount64;
             try
             {
-                foreach (var after in FindAgainAfter)
+                foreach (var after in trackerIsBack ? FindAgainAfter.Skip(1) : FindAgainAfter) // the client itself announces first when it is back
                 {
                     // Not at the same moment as the peer, or the offers cross.
                     var due = lostAt + (long)after.TotalMilliseconds + Random.Shared.Next(500);
@@ -334,8 +354,14 @@ namespace SpawnDev.Swarm.Transport
                         lock (_lock)
                         {
                             var now = Environment.TickCount64;
-                            if (_sessions.Any(s => s.PeerDevicePublicKey.AsSpan().SequenceEqual(peer))) return;
-                            if (_verifier.Current is not { } reg || !reg.HasRole(peer, SwarmRole.Worker) || !reg.HasRole(_deviceKey.PublicKey, SwarmRole.Worker)) return;
+                            var key = Convert.ToHexString(peer);
+                            if (!_lost.TryGetValue(key, out var mine) || mine.Search != search) return;
+                            if (_sessions.Any(s => s.PeerDevicePublicKey.AsSpan().SequenceEqual(peer))
+                                || _verifier.Current is not { } reg || !reg.HasRole(peer, SwarmRole.Worker) || !reg.HasRole(_deviceKey.PublicKey, SwarmRole.Worker))
+                            {
+                                _lost.Remove(key);
+                                return;
+                            }
                             if (_announcedAt >= due) break; // for another peer
                             wait = Math.Max(due, _announcedAt + (long)FindAgainPause.TotalMilliseconds) - now;
                             if (wait <= 0) _announcedAt = now;

@@ -123,6 +123,32 @@ namespace PlaywrightMultiTest
                 // A third one whose regular announces are too far apart to help a test (a lost session has to come back without them).
                 app.UseRtcSignaling("/announce-slow", new SpawnDev.RTC.Server.TrackerServerOptions { AnnounceIntervalSeconds = 600 });
 
+                // A fourth one that a test can send away for a while, as a hub that restarts: a socket to /tracker-away?id=..&ms=.. ends the connections made with
+                // /announce-away?id=.. and refuses new ones until then.
+                var away = new System.Collections.Concurrent.ConcurrentDictionary<string, long>();
+                var there = new System.Collections.Concurrent.ConcurrentDictionary<HttpContext, string>();
+                app.Use(async (ctx, next) =>
+                {
+                    var id = ctx.Request.Query["id"].ToString();
+                    if (ctx.Request.Path == "/tracker-away")
+                    {
+                        away[id] = Environment.TickCount64 + int.Parse(ctx.Request.Query["ms"].ToString());
+                        foreach (var (other, of) in there) if (of == id) other.Abort();
+                        using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
+                        await ws.CloseOutputAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, null, CancellationToken.None);
+                        return;
+                    }
+                    if (ctx.Request.Path != "/announce-away") { await next(); return; }
+                    there[ctx] = id;
+                    try
+                    {
+                        if (away.TryGetValue(id, out var until) && Environment.TickCount64 < until) { ctx.Abort(); return; }
+                        await next();
+                    }
+                    finally { there.TryRemove(ctx, out _); }
+                });
+                app.UseRtcSignaling("/announce-away", new SpawnDev.RTC.Server.TrackerServerOptions { AnnounceIntervalSeconds = 600 });
+
                 // Bench.HiddenTabTimers: the bench page posts its device public key (hex) and gets back what it needs to join.
                 // 404 unless a bench has set BenchEnroll.
                 app.MapPost("/bench/enroll", async (HttpContext ctx) =>

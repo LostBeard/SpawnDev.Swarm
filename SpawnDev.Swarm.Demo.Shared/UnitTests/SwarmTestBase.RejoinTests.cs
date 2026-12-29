@@ -129,6 +129,55 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             Expect(!aSessions[1].Closed.IsCompleted && !bSessions[1].Closed.IsCompleted, "the new session did not last");
         }
 
+        /// <summary>
+        /// The tracker is away for longer than the search for a lost device lasts, and the first connection after it fails: they find each other all the
+        /// same, without the next regular announce (10 minutes on this tracker). Found with a phone while the hub restarted, 2026-12-28.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Connector_LostWhileTheTrackerIsAway_IsBackSoon()
+        {
+            var id = Guid.NewGuid().ToString("N");
+            var fail = 0; // the handshakes that still have to fail
+            var after = new[] { TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500), TimeSpan.FromMilliseconds(1000) };
+            var s = await NewSwarmAsync();
+            var a = await SwarmKey.GenerateAsync(Crypto);
+            var b = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await RegistryAsync(s, 1, new[] { Member(a.PublicKey), Member(b.PublicKey) });
+            var aSessions = new List<SwarmSession>(); var bSessions = new List<SwarmSession>();
+            var failed = 0;
+            async Task<SwarmConnector> StartAsync(SwarmKey key, List<SwarmSession> list, Func<Task>? beforeProof)
+            {
+                var c = new SwarmConnector(Crypto, key, await PairedVerifierAsync(s, reg), TrackerUrl.Replace("/announce", "/announce-away?id=" + id))
+                {
+                    ConfigureSocket = TrackerSocketOptions, FindAgainAfter = after, FindAgainPause = TimeSpan.FromMilliseconds(300), BeforeProof = beforeProof,
+                    OnSession = ses => { ses.Start(); lock (list) list.Add(ses); return Task.CompletedTask; },
+                };
+                await c.StartAsync();
+                return c;
+            }
+            await using var ca = await StartAsync(a, aSessions, () =>
+            {
+                if (Interlocked.Decrement(ref fail) < 0) return Task.CompletedTask;
+                Interlocked.Increment(ref failed);
+                throw new InvalidOperationException("the test lets this connection fail");
+            });
+            await using var cb = await StartAsync(b, bSessions, null);
+            await WaitForAsync(() => Count(aSessions) == 1 && Count(bSessions) == 1, 30000, "both sessions");
+
+            using (var away = new System.Net.WebSockets.ClientWebSocket())
+            {
+                TrackerSocketOptions?.Invoke(away.Options);
+                await away.ConnectAsync(new Uri(TrackerUrl.Replace("/announce", $"/tracker-away?id={id}&ms=9000")), CancellationToken.None);
+            }
+            Volatile.Write(ref fail, 1);
+            lock (aSessions) aSessions[0].SuppressHeartbeat = true; // B takes A for dead after 6 s, and both searches end while the tracker is away
+            await Within(bSessions[0].Closed, 15000, "B losing A");
+            await WaitForAsync(() => Volatile.Read(ref failed) == 1, 45000, "the first connection after the tracker is back");
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            await WaitForAsync(() => Count(aSessions) == 2 && Count(bSessions) == 2, 20000, "a new session on both sides after the failed one");
+            Console.WriteLine($"back {sw.ElapsedMilliseconds} ms after the connection that failed");
+        }
+
         /// <summary>A session that one side closes on purpose stays closed: neither side hurries to make a new one.</summary>
         [TestMethod(Timeout = 90_000)]
         public async Task Connector_ClosedSession_IsNotHurriedBack()
