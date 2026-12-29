@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.24 (2026-12-28)
+
+Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.26 -> 2.5.27:
+
+- **Security (desktop): a process could end with a stack overflow while it received.** A TURN server that ended its TCP connection, for example at a restart, was
+  enough, and so were many empty UDP packets in a row at an open port. All earlier versions are affected; browsers are not.
+- Relayed connections of browsers no longer end after nine minutes, once the TURN server runs SpawnDev.RTC.Server 2.5.27.
+
 ## 0.3.23 (2026-12-28)
 
 Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.25 -> 2.5.26:
