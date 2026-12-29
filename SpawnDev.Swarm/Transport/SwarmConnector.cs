@@ -40,6 +40,7 @@ namespace SpawnDev.Swarm.Transport
             public RtcSwarmControlChannel? Control;
             public RtcSwarmControlChannel? Bulk;
             public bool HandshakeStarted;
+            public bool Answered, HasSession; // answered and no session yet: a connection in the making
         }
 
         /// <summary>
@@ -180,6 +181,7 @@ namespace SpawnDev.Swarm.Transport
             _client = new TrackerSignalingClient(_trackerUrl, RandomNumberGenerator.GetBytes(20), ConfigureSocket);
             _client.Subscribe(_room, _handler);
             _client.OnConnected += OnTrackerConnected;
+            _client.OnSwarmStats += OnSwarmStats;
             if (UseTrackerTurn)
             {
                 await TrackerTurn.PrepareAsync(_client, _room, w => TurnWarning?.Invoke(w), cancellationToken);
@@ -215,7 +217,12 @@ namespace SpawnDev.Swarm.Transport
         // The channels of an offer from the peer come with the connection. Without this, an attempt that never connects ended on this side without a word.
         private void OnPeerConnection(IRTCPeerConnection pc, string remoteHex)
         {
-            lock (_lock) if (_peers.TryGetValue(pc, out var state) && state.Bulk == null) _ = WaitForChannelsAsync(state);
+            lock (_lock)
+                if (_peers.TryGetValue(pc, out var state))
+                {
+                    state.Answered = true;
+                    if (state.Bulk == null) _ = WaitForChannelsAsync(state);
+                }
         }
 
         private async Task WaitForChannelsAsync(PeerState state)
@@ -281,7 +288,7 @@ namespace SpawnDev.Swarm.Transport
             // A peer older than handshake 4 is never sent a push. A connector playing an older member (the test hook) does not take
             // pushes either, exactly as a 0.3.0 build has no handler for them.
             if ((HandshakeAnnouncedVersion ?? Handshake.SwarmHello.CurrentVersion) >= SwarmRegistrySync.MinimumPeerVersion) _sync.Attach(session);
-            lock (_lock) { _sessions.Add(session); _unfinished.Add(session); _lost.Remove(Convert.ToHexString(session.PeerDevicePublicKey)); }
+            lock (_lock) { state.HasSession = true; _sessions.Add(session); _unfinished.Add(session); _lost.Remove(Convert.ToHexString(session.PeerDevicePublicKey)); }
             _ = session.Closed.ContinueWith(t =>
             {
                 lock (_lock) _sessions.Remove(session);
@@ -373,6 +380,55 @@ namespace SpawnDev.Swarm.Transport
                 }
             }
             catch { } // the connector has ended, or the tracker is away: its client announces when it is back
+        }
+
+        // When to look for devices that are in the room and not connected, counted from the tracker's word that they are there. Longer than a connection
+        // over a relay takes, and a few times only: a device in the room may be one that is no member any more.
+        internal TimeSpan[] LookAgainAfter { get; init; } = { TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(30) };
+        private int _others, _looks;
+        private bool _looking;
+
+        // The tracker says with each announce how many are in the room. A first connection that failed, or an offer that got lost on its way, left no trace
+        // here, and the two met with the next regular announce only: up to 120 s later on the hub (2026-12-29: one of 60 starts of five devices at once).
+        private void OnSwarmStats(RoomKey room, SignalingSwarmStats stats)
+        {
+            var others = stats.Complete + stats.Incomplete - 1;
+            TimeSpan after;
+            lock (_lock)
+            {
+                if (others != _others) { _others = others; _looks = 0; }
+                if (_looking || _looks >= LookAgainAfter.Length || !SomebodyIsMissing()) return;
+                _looking = true;
+                after = LookAgainAfter[_looks++];
+            }
+            _ = LookAgainAsync(after);
+        }
+
+        // Under _lock.
+        private bool SomebodyIsMissing() => _others > _sessions.Select(s => Convert.ToHexString(s.PeerDevicePublicKey)).Distinct().Count();
+
+        private async Task LookAgainAsync(TimeSpan after)
+        {
+            try
+            {
+                var wait = after + TimeSpan.FromMilliseconds(Random.Shared.Next(500)); // not at the same moment as the other one
+                while (true)
+                {
+                    await Task.Delay(wait, _ended.Token);
+                    lock (_lock)
+                    {
+                        if (!SomebodyIsMissing()) { _looking = false; return; }
+                        // New offers could take the place of a connection in the making. It ends by itself after HandshakeTimeout at the latest.
+                        var now = Environment.TickCount64;
+                        var pause = _announcedAt + (long)FindAgainPause.TotalMilliseconds - now;
+                        if (_peers.Values.Any(p => p.Answered && !p.HasSession)) wait = TimeSpan.FromMilliseconds(500);
+                        else if (pause > 0) wait = TimeSpan.FromMilliseconds(pause);
+                        else { _announcedAt = now; _looking = false; break; }
+                    }
+                }
+                if (_client is { } client) await client.AnnounceAsync(_room, new AnnounceOptions { NumWant = NumWant }, _ended.Token); // its answer brings the next look
+            }
+            catch { } // the connector has ended, or the tracker is away
         }
 
         private int _disposed;

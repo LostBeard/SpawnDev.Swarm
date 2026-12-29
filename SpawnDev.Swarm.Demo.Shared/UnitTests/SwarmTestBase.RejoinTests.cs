@@ -178,6 +178,42 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             Console.WriteLine($"back {sw.ElapsedMilliseconds} ms after the connection that failed");
         }
 
+        /// <summary>
+        /// The first connection of two devices fails: they try again within seconds, not with the next regular announce (10 minutes on this tracker). Before,
+        /// only a device that had been connected was searched for.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Connector_FirstConnectionFails_NextOneComesSoon()
+        {
+            var fail = 1;
+            var s = await NewSwarmAsync();
+            var (a, b) = (await SwarmKey.GenerateAsync(Crypto), await SwarmKey.GenerateAsync(Crypto));
+            var reg = await RegistryAsync(s, 1, new[] { Member(a.PublicKey), Member(b.PublicKey) });
+            var aSessions = new List<SwarmSession>(); var bSessions = new List<SwarmSession>();
+            async Task<SwarmConnector> StartAsync(SwarmKey key, List<SwarmSession> list, Func<Task>? beforeProof)
+            {
+                var c = new SwarmConnector(Crypto, key, await PairedVerifierAsync(s, reg), TrackerUrl.Replace("/announce", "/announce-away?id=" + s.GetHashCode()))
+                {
+                    ConfigureSocket = TrackerSocketOptions, BeforeProof = beforeProof,
+                    OnSession = ses => { ses.Start(); lock (list) list.Add(ses); return Task.CompletedTask; },
+                };
+                await c.StartAsync();
+                return c;
+            }
+            var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var ca = await StartAsync(a, aSessions, () =>
+            {
+                if (Interlocked.Decrement(ref fail) < 0) return Task.CompletedTask;
+                failed.TrySetResult();
+                throw new InvalidOperationException("the test lets this connection fail");
+            });
+            await using var cb = await StartAsync(b, bSessions, null);
+            await Within(failed.Task.ContinueWith(_ => true), 20000, "the first connection");
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            await WaitForAsync(() => Count(aSessions) == 1 && Count(bSessions) == 1, 30000, "sessions after the first connection failed");
+            Console.WriteLine($"connected {sw.ElapsedMilliseconds} ms after the connection that failed");
+        }
+
         /// <summary>A session that one side closes on purpose stays closed: neither side hurries to make a new one.</summary>
         [TestMethod(Timeout = 90_000)]
         public async Task Connector_ClosedSession_IsNotHurriedBack()
