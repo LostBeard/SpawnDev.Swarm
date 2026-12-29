@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.23 (2026-12-28)
+
+Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.25 -> 2.5.26:
+
+- **A phone that was locked or in the background is back within seconds.** It took minutes: its line to the tracker was dead without a sign, its first offers
+  after the reconnect had no way through a router, and a page that Android had frozen did not notice that it goes on. Measured on a Galaxy S25 and a Pixel 9
+  over the internet: 12 of 12 returns within 5 seconds. While it is in the background the phone is still gone: Android takes its network after about 5 seconds.
+- **After a reconnect to the tracker the first connections work over the internet,** on every device that uses the tracker's TURN server.
+
 ## 0.3.22 (2026-12-28)
 
 Works with 0.3.0 and later. Nothing changes on the wire.
