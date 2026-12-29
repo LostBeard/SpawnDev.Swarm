@@ -7,6 +7,8 @@ Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.28 -> 
 - **A first connection that fails is made up for within seconds.** Two devices whose first attempt failed met again with the next regular announce, up to two minutes later. Now a
   device looks again as long as the tracker counts more devices in the hive than it is connected to: after about 5, 12 and 30 s.
 - **A device that starts while the tracker is away gets into its hive when the tracker is back,** and devices are back within seconds of a tracker's restart, not minutes.
+- **Announcing costs a device much less.** Each announce made five new connections, whoever was there. Now it makes one for each other device in the hive, five at most, and none
+  when all of them are connected.
 
 ## 0.3.25 (2026-12-29)
 

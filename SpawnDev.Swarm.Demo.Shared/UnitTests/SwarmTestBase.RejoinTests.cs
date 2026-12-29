@@ -214,11 +214,47 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             Console.WriteLine($"connected {sw.ElapsedMilliseconds} ms after the connection that failed");
         }
 
+        /// <summary>
+        /// A connection is made for each device that is there, and none for nobody. Every announce made five, whoever was there: on a small PC that took seconds, and all but
+        /// one for each other device were thrown away (2026-12-29).
+        /// </summary>
+        [TestMethod(Timeout = 60000)]
+        public async Task Connector_MakesNoConnectionsForNobody()
+        {
+            var s = await NewSwarmAsync();
+            var keys = new[] { await SwarmKey.GenerateAsync(Crypto), await SwarmKey.GenerateAsync(Crypto), await SwarmKey.GenerateAsync(Crypto) };
+            var reg = await RegistryAsync(s, 1, keys.Select(k => Member(k.PublicKey)).ToArray());
+            var connectors = new List<SwarmConnector>();
+            var sessions = keys.Select(_ => new List<SwarmSession>()).ToArray();
+            try
+            {
+                for (var i = 0; i < 3; i++)
+                {
+                    var mine = sessions[i];
+                    var c = new SwarmConnector(Crypto, keys[i], await PairedVerifierAsync(s, reg), TrackerUrl.Replace("/announce", "/announce-away?id=" + s.GetHashCode()))
+                    {
+                        ConfigureSocket = TrackerSocketOptions, UseTrackerTurn = true,
+                        OnSession = ses => { ses.Start(); lock (mine) mine.Add(ses); return Task.CompletedTask; },
+                    };
+                    connectors.Add(c);
+                    await c.StartAsync();
+                    if (i == 0) Expect(c.ConnectionsMade == 0, $"the first device made {c.ConnectionsMade} connections for nobody");
+                    var n = i;
+                    await WaitForAsync(() => sessions.Take(n + 1).All(l => Count(l) == n), 20000, $"{n + 1} devices that all have each other");
+                }
+                var made = string.Join(", ", connectors.Select(c => c.ConnectionsMade));
+                Expect(connectors.Sum(c => c.ConnectionsMade) == 6, $"three devices have made {made} connections, two each are enough");
+                Expect(connectors.All(c => c.Offers() == 0), "a device that has everybody would make offers with its next announce");
+            }
+            finally { foreach (var c in connectors) await c.DisposeAsync(); }
+        }
+
         /// <summary>A session that one side closes on purpose stays closed: neither side hurries to make a new one.</summary>
         [TestMethod(Timeout = 90_000)]
         public async Task Connector_ClosedSession_IsNotHurriedBack()
         {
-            var (ca, cb, aSessions, bSessions) = await TwoConnectorsAsync();
+            // Each looks for devices that are missing a while after its start: here within the wait below. That one is not missing.
+            var (ca, cb, aSessions, bSessions) = await TwoConnectorsAsync(lookAgainAfter: 3.5);
             await using var _ = ca; await using var __ = cb;
             aSessions[0].Close();
             var reason = await Within(bSessions[0].Closed, 10000, "B hearing the goodbye");
@@ -229,7 +265,7 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
 
         private static int Count(List<SwarmSession> sessions) { lock (sessions) return sessions.Count; }
 
-        private async Task<(SwarmConnector A, SwarmConnector B, List<SwarmSession> ASessions, List<SwarmSession> BSessions)> TwoConnectorsAsync()
+        private async Task<(SwarmConnector A, SwarmConnector B, List<SwarmSession> ASessions, List<SwarmSession> BSessions)> TwoConnectorsAsync(double lookAgainAfter = 5)
         {
             var s = await NewSwarmAsync();
             var a = await SwarmKey.GenerateAsync(Crypto);
@@ -237,8 +273,9 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var reg = await RegistryAsync(s, 1, new[] { Member(a.PublicKey), Member(b.PublicKey) });
             var aSessions = new List<SwarmSession>(); var bSessions = new List<SwarmSession>();
             Func<SwarmSession, Task> Keep(List<SwarmSession> list) => ses => { ses.Start(); lock (list) list.Add(ses); return Task.CompletedTask; };
-            var ca = new SwarmConnector(Crypto, a, await PairedVerifierAsync(s, reg), SlowTrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Keep(aSessions) };
-            var cb = new SwarmConnector(Crypto, b, await PairedVerifierAsync(s, reg), SlowTrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Keep(bSessions) };
+            var look = new[] { TimeSpan.FromSeconds(lookAgainAfter), TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(30) };
+            var ca = new SwarmConnector(Crypto, a, await PairedVerifierAsync(s, reg), SlowTrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Keep(aSessions), LookAgainAfter = look };
+            var cb = new SwarmConnector(Crypto, b, await PairedVerifierAsync(s, reg), SlowTrackerUrl) { ConfigureSocket = TrackerSocketOptions, OnSession = Keep(bSessions), LookAgainAfter = look };
             await ca.StartAsync();
             await cb.StartAsync();
             await WaitForAsync(() => Count(aSessions) > 0 && Count(bSessions) > 0, 30000, "both sessions");

@@ -82,7 +82,7 @@ namespace SpawnDev.Swarm.Transport
         /// </summary>
         public Action<System.Net.WebSockets.ClientWebSocketOptions>? ConfigureSocket { get; init; }
 
-        /// <summary>How many offers each announce carries.</summary>
+        /// <summary>How many offers an announce carries at most. It carries fewer when fewer devices are in the room, and none when all of them are connected.</summary>
         public int NumWant { get; init; } = 5;
 
         /// <summary>
@@ -185,9 +185,9 @@ namespace SpawnDev.Swarm.Transport
             if (UseTrackerTurn)
             {
                 await TrackerTurn.PrepareAsync(_client, _room, w => TurnWarning?.Invoke(w), cancellationToken);
-                await _client.AnnounceAsync(_room, new AnnounceOptions { NumWant = NumWant }, cancellationToken);
+                await _client.AnnounceAsync(_room, new AnnounceOptions { NumWant = Offers(), NumWantNow = Offers }, cancellationToken); // the tracker has said by now who is there
             }
-            else await _client.AnnounceAsync(_room, new AnnounceOptions { Event = "started", NumWant = NumWant }, cancellationToken);
+            else await _client.AnnounceAsync(_room, new AnnounceOptions { Event = "started", NumWant = NumWant, NumWantNow = Offers }, cancellationToken);
         }
 
         // Test hook: the connector without a tracker; the test carries offers and answers.
@@ -207,6 +207,7 @@ namespace SpawnDev.Swarm.Transport
 
         private Task OnPeerConnectionCreated(IRTCPeerConnection pc, string remoteHex)
         {
+            Interlocked.Increment(ref ConnectionsMade);
             var state = new PeerState { Pc = pc };
             // An offer this side makes: the handler created swarm-ctl; add swarm-bulk and wrap it now. The channels of an offer from the peer arrive later.
             if (remoteHex.Length == 0) state.Bulk = new RtcSwarmControlChannel(pc, pc.CreateDataChannel(SwarmSession.BulkLabel));
@@ -288,11 +289,12 @@ namespace SpawnDev.Swarm.Transport
             // A peer older than handshake 4 is never sent a push. A connector playing an older member (the test hook) does not take
             // pushes either, exactly as a 0.3.0 build has no handler for them.
             if ((HandshakeAnnouncedVersion ?? Handshake.SwarmHello.CurrentVersion) >= SwarmRegistrySync.MinimumPeerVersion) _sync.Attach(session);
-            lock (_lock) { state.HasSession = true; _sessions.Add(session); _unfinished.Add(session); _lost.Remove(Convert.ToHexString(session.PeerDevicePublicKey)); }
+            lock (_lock) { state.HasSession = true; _sessions.Add(session); _unfinished.Add(session); _lost.Remove(Convert.ToHexString(session.PeerDevicePublicKey)); _closed.Remove(Convert.ToHexString(session.PeerDevicePublicKey)); }
             _ = session.Closed.ContinueWith(t =>
             {
-                lock (_lock) _sessions.Remove(session);
-                if (t.Result is SwarmCloseReason.ChannelClosed or SwarmCloseReason.ConnectionLost or SwarmCloseReason.PeerUnresponsive) FindAgain(session.PeerDevicePublicKey);
+                var lost = t.Result is SwarmCloseReason.ChannelClosed or SwarmCloseReason.ConnectionLost or SwarmCloseReason.PeerUnresponsive;
+                lock (_lock) { _sessions.Remove(session); if (lost) _closed.Remove(Convert.ToHexString(session.PeerDevicePublicKey)); else _closed.Add(Convert.ToHexString(session.PeerDevicePublicKey)); }
+                if (lost) FindAgain(session.PeerDevicePublicKey);
             }, TaskScheduler.Default);
             // When the session ends (PeerUnresponsive, revoked, closed), end its connection too. SpawnDev.RTC's room handler
             // keeps a CONNECTED connection against duplicate offers from the same peer (RTC 2.5.1), so a dead session's
@@ -338,7 +340,7 @@ namespace SpawnDev.Swarm.Transport
         private void OnTrackerConnected()
         {
             byte[][] lost;
-            lock (_lock) lost = _lost.Values.Select(l => l.Peer).ToArray();
+            lock (_lock) { _others = -1; _closed.Clear(); lost = _lost.Values.Select(l => l.Peer).ToArray(); }
             foreach (var peer in lost) FindAgain(peer, trackerIsBack: true);
         }
 
@@ -374,7 +376,7 @@ namespace SpawnDev.Swarm.Transport
                             if (wait <= 0) _announcedAt = now;
                         }
                         if (wait > 0) { await Task.Delay(TimeSpan.FromMilliseconds(wait), _ended.Token); continue; }
-                        await client.AnnounceAsync(_room, new AnnounceOptions { NumWant = NumWant }, _ended.Token);
+                        await client.AnnounceAsync(_room, new AnnounceOptions { NumWant = NumWant, NumWantNow = Offers }, _ended.Token);
                         break;
                     }
                 }
@@ -385,8 +387,10 @@ namespace SpawnDev.Swarm.Transport
         // When to look for devices that are in the room and not connected, counted from the tracker's word that they are there. Longer than a connection
         // over a relay takes, and a few times only: a device in the room may be one that is no member any more.
         internal TimeSpan[] LookAgainAfter { get; init; } = { TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(30) };
-        private int _others, _looks;
+        internal int ConnectionsMade; // tests
+        private int _others = -1, _looks; // -1: this tracker has not said yet how many are there
         private bool _looking;
+        private readonly HashSet<string> _closed = new(); // devices whose session was closed on purpose, and that may still be in the room
 
         // The tracker says with each announce how many are in the room. A first connection that failed, or an offer that got lost on its way, left no trace
         // here, and the two met with the next regular announce only: up to 120 s later on the hub (2026-12-29: one of 60 starts of five devices at once).
@@ -396,6 +400,7 @@ namespace SpawnDev.Swarm.Transport
             TimeSpan after;
             lock (_lock)
             {
+                if (others < _others) _closed.Clear(); // one of them may have left, and somebody else counts now
                 if (others != _others) { _others = others; _looks = 0; }
                 if (_looking || _looks >= LookAgainAfter.Length || !SomebodyIsMissing()) return;
                 _looking = true;
@@ -404,8 +409,20 @@ namespace SpawnDev.Swarm.Transport
             _ = LookAgainAsync(after);
         }
 
-        // Under _lock.
-        private bool SomebodyIsMissing() => _others > _sessions.Select(s => Convert.ToHexString(s.PeerDevicePublicKey)).Distinct().Count();
+        // Under _lock. A session that was closed on purpose is not looked for: it may come back with a regular announce, which nobody hurries.
+        private bool SomebodyIsMissing() => _others > Connected().Union(_closed).Count();
+        private IEnumerable<string> Connected() => _sessions.Select(s => Convert.ToHexString(s.PeerDevicePublicKey)).Distinct();
+
+        // Every offer is a connection that is made and thrown away if nobody takes it. On a small PC, five at each announce took seconds in which everything
+        // else had to wait (2026-12-29). Whoever comes new makes offers too, so a device that has everybody needs none.
+        internal int Offers()
+        {
+            lock (_lock)
+            {
+                if (_others < 0 || _lost.Count > 0) return NumWant;
+                return _others > Connected().Count() ? Math.Min(NumWant, _others) : 0; // as many as there are others: the tracker deals them out, also to those who are connected
+            }
+        }
 
         private async Task LookAgainAsync(TimeSpan after)
         {
@@ -426,7 +443,7 @@ namespace SpawnDev.Swarm.Transport
                         else { _announcedAt = now; _looking = false; break; }
                     }
                 }
-                if (_client is { } client) await client.AnnounceAsync(_room, new AnnounceOptions { NumWant = NumWant }, _ended.Token); // its answer brings the next look
+                if (_client is { } client) await client.AnnounceAsync(_room, new AnnounceOptions { NumWant = Offers(), NumWantNow = Offers }, _ended.Token); // its answer brings the next look
             }
             catch { } // the connector has ended, or the tracker is away
         }
