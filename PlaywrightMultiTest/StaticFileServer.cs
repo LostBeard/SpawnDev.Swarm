@@ -135,7 +135,9 @@ namespace PlaywrightMultiTest
                         away[id] = Environment.TickCount64 + int.Parse(ctx.Request.Query["ms"].ToString());
                         foreach (var (other, of) in there) if (of == id) other.Abort();
                         using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
-                        await ws.CloseOutputAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, null, CancellationToken.None);
+                        // Until the test lets go: a connection that ends right after it opened is a failed one in Firefox (2026-12-30, on a Mac).
+                        using var limit = new CancellationTokenSource(5000);
+                        try { await ws.ReceiveAsync(new byte[1], limit.Token); } catch { }
                         return;
                     }
                     if (ctx.Request.Path != "/announce-away") { await next(); return; }
