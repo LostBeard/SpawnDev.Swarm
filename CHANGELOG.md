@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.27 (2026-12-31)
+
+Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.29 -> 2.5.30:
+
+- **A desktop device on a busy PC could be connected and still get no session,** because its data channels never opened.
+
 ## 0.3.26 (2026-12-31)
 
 Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.28 -> 2.5.29:
