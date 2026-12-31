@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.26 (not released)
+## 0.3.26 (2026-12-31)
 
 Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.28 -> 2.5.29:
 

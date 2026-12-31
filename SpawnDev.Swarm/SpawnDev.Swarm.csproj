@@ -6,11 +6,11 @@
 		<Nullable>enable</Nullable>
 		<!-- A published app keeps only what it uses of this library. Sets IsTrimmable and turns on the trim and AOT warnings. -->
 		<IsAotCompatible>true</IsAotCompatible>
-		<Version>0.3.26-local.4</Version>
+		<Version>0.3.26</Version>
 		<PackageId>SpawnDev.Swarm</PackageId>
 		<Authors>LostBeard</Authors>
 		<Description>Membership, identity, authority and transport for a swarm of trusted devices on WebRTC. Browser and desktop .NET.</Description>
-		<PackageReleaseNotes>v0.3.25: an iPhone connects without waiting 25 seconds first (SpawnDev.RTC 2.5.28); devices find each other again within seconds after the tracker was away. Full history: CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v0.3.26: a first connection that fails is made up for within seconds, devices are back soon after a tracker's restart, and announcing costs much less (SpawnDev.RTC 2.5.29). Full history: CHANGELOG.md.</PackageReleaseNotes>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Swarm</RepositoryUrl>
 		<!-- 0.1.0 shipped without it (nuget.org: "Readme missing"); packed from the next version on. -->
@@ -43,7 +43,7 @@
 		<ProjectReference Include="..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj" />
 	</ItemGroup>
 	<ItemGroup Condition="!Exists('$(MSBuildThisFileDirectory)..\..\..\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC\SpawnDev.RTC.csproj')">
-		<PackageReference Include="SpawnDev.RTC" Version="2.5.29-local.10" />
+		<PackageReference Include="SpawnDev.RTC" Version="2.5.29" />
 	</ItemGroup>
 
 </Project>
