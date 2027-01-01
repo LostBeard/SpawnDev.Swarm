@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.30, not released
+
+- **A device whose page was closed is noticed sooner,** if the tracker is the next SpawnDev.RTC.Server: it says that the device's connection has ended, the session asks the device itself and closes after
+  two heartbeats of silence instead of six. A device that only lost the tracker answers and stays.
+
 ## 0.3.29 (2027-01-01)
 
 Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.31 -> 2.5.32:

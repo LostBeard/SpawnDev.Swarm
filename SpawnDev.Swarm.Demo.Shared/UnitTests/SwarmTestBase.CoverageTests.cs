@@ -176,6 +176,31 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
                 $"closed after {sw.ElapsedMilliseconds} ms; expected just over {limit.TotalMilliseconds:0} ms ({p.B.MissedBeatsBeforeClose} missed beats)");
         }
 
+        /// <summary>A silent peer that the tracker has lost too is closed after two beats of silence, not after six.</summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_SilentPeer_TrackerLostIt_ClosedSooner()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.A.Start(); p.B.Start();
+            await Task.Delay(1500);
+            p.A.SuppressHeartbeat = true;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            p.B.PeerMayBeGone();
+            var reason = await Within(p.B.Closed, 15000, "B to give up on the silent peer");
+            Expect(reason == SwarmCloseReason.PeerUnresponsive, $"expected PeerUnresponsive, got {reason} ({p.B.CloseDetail})");
+            Expect(sw.Elapsed >= p.B.HeartbeatInterval * 0.9 && sw.Elapsed < p.B.HeartbeatInterval * 4, $"closed after {sw.ElapsedMilliseconds} ms; expected about 2 beats ({p.B.CloseDetail})");
+        }
+
+        /// <summary>A peer that only lost its tracker answers and stays, however often the tracker says that it is gone.</summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Session_LivePeer_TrackerLostIt_Stays()
+        {
+            using var p = await ConnectSessionsAsync();
+            p.A.Start(); p.B.Start();
+            for (int i = 0; i < 12; i++) { p.A.PeerMayBeGone(); p.B.PeerMayBeGone(); await Task.Delay(500); }
+            Expect(!p.A.Closed.IsCompleted && !p.B.Closed.IsCompleted, $"closed a peer that answers: A {p.A.CloseDetail}, B {p.B.CloseDetail}");
+        }
+
         /// <summary>
         /// A peer whose heartbeat TIMER is starved (a background browser tab) but whose network events still run stays open: it
         /// answers each of the other side's heartbeats at once (an echo), so B keeps hearing it. Echoes are never answered, so

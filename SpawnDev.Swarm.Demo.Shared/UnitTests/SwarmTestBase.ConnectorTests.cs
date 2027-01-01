@@ -90,6 +90,52 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             Expect(reason == SwarmCloseReason.PeerUnresponsive, $"B closed {reason} {sb.CloseDetail}, expected PeerUnresponsive");
         }
 
+        /// <summary>
+        /// The whole way of a page that was closed: A goes silent and its socket to the tracker ends, the tracker tells B, and B closes the session after about
+        /// two beats. With six it takes more than five seconds. Then A's tracker client ends while A is there: B keeps the session.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Connector_TrackerLosesAPeer_OnlyASilentOneIsClosed()
+        {
+            foreach (var silent in new[] { true, false })
+            {
+                var s = await NewSwarmAsync();
+                var a = await SwarmKey.GenerateAsync(Crypto);
+                var b = await SwarmKey.GenerateAsync(Crypto);
+                var reg = await RegistryAsync(s, 1, new[] { Member(a.PublicKey), Member(b.PublicKey) });
+                var aSession = new TaskCompletionSource<SwarmSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var bSession = new TaskCompletionSource<SwarmSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+                await using var ca = new SwarmConnector(Crypto, a, await PairedVerifierAsync(s, reg), TrackerUrl)
+                {
+                    ConfigureSocket = TrackerSocketOptions,
+                    OnSession = ses => { ses.Start(); aSession.TrySetResult(ses); return Task.CompletedTask; },
+                };
+                await using var cb = new SwarmConnector(Crypto, b, await PairedVerifierAsync(s, reg), TrackerUrl)
+                {
+                    ConfigureSocket = TrackerSocketOptions,
+                    OnSession = ses => { ses.Start(); bSession.TrySetResult(ses); return Task.CompletedTask; },
+                };
+                await ca.StartAsync();
+                await cb.StartAsync();
+                var sa = await Within(aSession.Task, 45000, "A's session");
+                var sb = await Within(bSession.Task, 45000, "B's session");
+                await Task.Delay(1500);
+                sa.SuppressHeartbeat = silent;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                await ca.Client!.DisposeAsync();
+                if (silent)
+                {
+                    var reason = await Within(sb.Closed, 15000, "B closing the silent peer");
+                    Expect(reason == SwarmCloseReason.PeerUnresponsive && sw.Elapsed < TimeSpan.FromSeconds(4.5), $"B closed {reason} after {sw.ElapsedMilliseconds} ms ({sb.CloseDetail}); expected PeerUnresponsive after about 2 s");
+                }
+                else
+                {
+                    await Task.Delay(5000);
+                    Expect(!sb.Closed.IsCompleted, $"B closed a peer that is there: {sb.CloseDetail}");
+                }
+            }
+        }
+
         /// <summary>Two enrolled devices meet through the tracker; each gets one authenticated session for the other, and a message crosses.</summary>
         [TestMethod(Timeout = 90_000)]
         public async Task Connector_TwoDevices_GetSessions()

@@ -568,6 +568,42 @@ namespace SpawnDev.Swarm.Transport
             }
         }
 
+        private int _asking;
+
+        /// <summary>
+        /// Somebody who is not this peer says that it has gone (the tracker, when the peer's page was closed). The peer is asked, and for the next four
+        /// heartbeat intervals the session closes after two of silence and not after <see cref="MissedBeatsBeforeClose"/>. A peer that is there answers.
+        /// </summary>
+        internal void PeerMayBeGone()
+        {
+            if (_closed.Task.IsCompleted || HeartbeatInterval <= TimeSpan.Zero || Interlocked.Exchange(ref _asking, 1) == 1) return;
+            _ = Observed(Task.Run(AskAsync), "asking a peer that may be gone");
+        }
+
+        private async Task AskAsync()
+        {
+            try
+            {
+                var limit = HeartbeatInterval * 2;
+                if (limit >= HeartbeatInterval * MissedBeatsBeforeClose) return;
+                var asked = TimeProvider.GetTimestamp();
+                SendHeartbeat(echo: false);
+                while (TimeProvider.GetElapsedTime(asked) < HeartbeatInterval * 4)
+                {
+                    var step = TimeProvider.GetTimestamp();
+                    await Task.WhenAny(Task.Delay(HeartbeatInterval / 4, TimeProvider), _closed.Task);
+                    if (_closed.Task.IsCompleted) return;
+                    // This device stood still itself: what came meanwhile is waiting. The heartbeat loop goes on with its own limit.
+                    if (TimeProvider.GetElapsedTime(step) > HeartbeatInterval) return;
+                    if (TimeProvider.GetElapsedTime(asked) < HeartbeatInterval || TimeProvider.GetElapsedTime(Volatile.Read(ref _lastHeard)) < limit) continue;
+                    CloseDetail = $"the tracker lost the peer, and nothing came from it for {limit.TotalMilliseconds:0} ms";
+                    Close(SwarmCloseReason.PeerUnresponsive);
+                    return;
+                }
+            }
+            finally { Volatile.Write(ref _asking, 0); }
+        }
+
         private bool SendHeartbeat(bool echo)
         {
             var id = new byte[16];

@@ -28,6 +28,8 @@ namespace SpawnDev.Swarm.Transport
         // By connection, not by peer: while two offers cross, a peer has two, and the one that is given up must not get the other's channels.
         private readonly Dictionary<IRTCPeerConnection, PeerState> _peers = new();
         private TrackerSignalingClient? _client;
+        // Test hook: its end is what the tracker sees of a page that was closed.
+        internal TrackerSignalingClient? Client => _client;
         private RtcPeerConnectionRoomHandler? _handler;
         private readonly SwarmRegistrySync _sync;
         private readonly HashSet<SwarmSession> _sessions = new();
@@ -40,6 +42,8 @@ namespace SpawnDev.Swarm.Transport
             public RtcSwarmControlChannel? Control;
             public RtcSwarmControlChannel? Bulk;
             public bool HandshakeStarted;
+            public string PeerId = ""; // of the tracker
+            public SwarmSession? Session;
             public bool Answered, HasSession; // answered and no session yet: a connection in the making
         }
 
@@ -199,6 +203,7 @@ namespace SpawnDev.Swarm.Transport
             _handler.OnPeerConnection += OnPeerConnection;
             _handler.OnPeerDataChannel += OnDataChannel;
             _handler.OnPeerConnectionDropped += Forget;
+            _handler.OnPeerGone += OnPeerGone;
             return _handler;
         }
 
@@ -222,8 +227,17 @@ namespace SpawnDev.Swarm.Transport
                 if (_peers.TryGetValue(pc, out var state))
                 {
                     state.Answered = true;
+                    state.PeerId = remoteHex;
                     if (state.Bulk == null) _ = WaitForChannelsAsync(state);
                 }
+        }
+
+        // The tracker says that this peer's connection to it has ended. Its session asks the peer itself.
+        private void OnPeerGone(string remoteHex)
+        {
+            SwarmSession[] sessions;
+            lock (_lock) sessions = _peers.Values.Where(p => p.PeerId == remoteHex && p.Session != null).Select(p => p.Session!).ToArray();
+            foreach (var session in sessions) session.PeerMayBeGone();
         }
 
         private async Task WaitForChannelsAsync(PeerState state)
@@ -289,7 +303,7 @@ namespace SpawnDev.Swarm.Transport
             // A peer older than handshake 4 is never sent a push. A connector playing an older member (the test hook) does not take
             // pushes either, exactly as a 0.3.0 build has no handler for them.
             if ((HandshakeAnnouncedVersion ?? Handshake.SwarmHello.CurrentVersion) >= SwarmRegistrySync.MinimumPeerVersion) _sync.Attach(session);
-            lock (_lock) { state.HasSession = true; _sessions.Add(session); _unfinished.Add(session); _lost.Remove(Convert.ToHexString(session.PeerDevicePublicKey)); _closed.Remove(Convert.ToHexString(session.PeerDevicePublicKey)); }
+            lock (_lock) { state.HasSession = true; state.Session = session; _sessions.Add(session); _unfinished.Add(session); _lost.Remove(Convert.ToHexString(session.PeerDevicePublicKey)); _closed.Remove(Convert.ToHexString(session.PeerDevicePublicKey)); }
             _ = session.Closed.ContinueWith(t =>
             {
                 var lost = t.Result is SwarmCloseReason.ChannelClosed or SwarmCloseReason.ConnectionLost or SwarmCloseReason.PeerUnresponsive;
