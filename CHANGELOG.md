@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.29 (not released)
+
+Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.31 -> 2.5.32:
+
+- **Devices that started at the same moment often needed 5 s more to find each other.** The first one there heard of nobody and made no offers, and waited before it acted on the others.
+  Now it makes them as soon as it hears of more devices than it made offers for.
+- **Two devices that started at the same moment could each give up the connection the other one kept,** and needed up to 18 s for the next one.
+
 ## 0.3.28 (2026-12-31)
 
 Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.30 -> 2.5.31:

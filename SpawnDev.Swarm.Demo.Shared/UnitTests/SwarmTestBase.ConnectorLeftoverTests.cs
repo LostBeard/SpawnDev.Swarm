@@ -30,8 +30,8 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
         }
 
         /// <summary>
-        /// Both devices offer, and A has the answer to its own offer while it still works on the one from B, which wins. A gave the channels of B's connection to
-        /// its own, which it had just given up: no handshake, 15 s of silence, and the two met again only with the next announce.
+        /// Both devices offer and both answer, so each has two connections to the other for a moment, and B's wins. The channels have to go to that one: once they went to
+        /// the one just given up, no handshake, 15 s of silence, and the two met again only with the next announce.
         /// </summary>
         [TestMethod(Timeout = 60_000)]
         public async Task Connector_CrossingOffers_TheWinnerGetsItsSession()
@@ -45,17 +45,10 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             var fromB = (await b.CreateOffersAsync(5, default)).OrderBy(o => Convert.ToHexString(o.OfferId), StringComparer.Ordinal).First();
             if (string.CompareOrdinal(Convert.ToHexString(fromB.OfferId), Convert.ToHexString(fromA.OfferId)) >= 0) throw new UnsupportedTestException("the ids fell the other way round (1 in 252)");
 
-            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var create = a.OnPeerConnectionCreated!;
-            a.OnPeerConnectionCreated = async (pc, remote) => { await create(pc, remote); if (remote.Length > 0) { held.TrySetResult(); await go.Task; } };
-            var late = a.HandleOfferAsync(idB, fromB.OfferId, fromB.OfferSdp, default);
-            await held.Task;
-            // Without addresses: A's own offer must not connect the two before the other one is through.
+            // Each has answered the other's offer before it has the answer to its own. A's own one comes without addresses: it must not connect before the other one is through.
+            var answerOfA = await a.HandleOfferAsync(idB, fromB.OfferId, fromB.OfferSdp, default) ?? throw new Exception("fixture: A gave no answer");
             var answerOfB = await b.HandleOfferAsync(idA, fromA.OfferId, Bare(fromA.OfferSdp), default) ?? throw new Exception("fixture: B gave no answer");
             await a.HandleAnswerAsync(idB, fromA.OfferId, Bare(answerOfB), default);
-            go.SetResult();
-            var answerOfA = await late ?? throw new Exception("fixture: A refused the offer that wins");
             await b.HandleAnswerAsync(idA, fromB.OfferId, answerOfA, default);
 
             await WaitForAsync(() => { lock (p.SA) lock (p.SB) return p.SA.Count == 1 && p.SB.Count == 1; }, 20000, "a session on both sides");

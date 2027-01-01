@@ -249,6 +249,62 @@ namespace SpawnDev.Swarm.Demo.Shared.UnitTests
             finally { foreach (var c in connectors) await c.DisposeAsync(); }
         }
 
+        /// <summary>
+        /// A device that was alone made no offers. It hears that others are there: it offers at once, not when it looks for missing devices later (here after a minute),
+        /// and once only for the same number.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Connector_HearsOfMoreThanItOfferedFor_OffersAtOnce()
+        {
+            var s = await NewSwarmAsync();
+            var a = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await RegistryAsync(s, 1, new[] { Member(a.PublicKey) });
+            await using var c = new SwarmConnector(Crypto, a, await PairedVerifierAsync(s, reg), SlowTrackerUrl) { ConfigureSocket = TrackerSocketOptions, UseTrackerTurn = true, LookAgainAfter = new[] { TimeSpan.FromMinutes(1) } };
+            await c.StartAsync();
+            await Task.Delay(1000); // the answer to its announce
+            Expect(c.ConnectionsMade == 0, $"fixture: {c.ConnectionsMade} connections for nobody");
+            var room = await SwarmConnector.RoomForHiveAsync(Crypto, s.HiveId);
+            void Hears(int inTheRoom) => c.OnSwarmStats(room, new SpawnDev.RTC.Signaling.SignalingSwarmStats(0, inTheRoom, null));
+            Hears(3);
+            await WaitForAsync(() => c.ConnectionsMade == 2, 5000, "an offer for each of the two others");
+            await Task.Delay(1500);
+            Hears(3);
+            await Task.Delay(1500);
+            Expect(c.ConnectionsMade == 2, $"{c.ConnectionsMade} connections made for two others");
+        }
+
+        /// <summary>Three devices that start at the same moment have each other without the search for missing ones, six times.</summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Connector_ThreeStartTogether_FindEachOther()
+        {
+            async Task<string?> Round()
+            {
+                var s = await NewSwarmAsync();
+                var keys = new[] { await SwarmKey.GenerateAsync(Crypto), await SwarmKey.GenerateAsync(Crypto), await SwarmKey.GenerateAsync(Crypto) };
+                var reg = await RegistryAsync(s, 1, keys.Select(k => Member(k.PublicKey)).ToArray());
+                var sessions = keys.Select(_ => new List<SwarmSession>()).ToArray();
+                var connectors = new List<SwarmConnector>();
+                try
+                {
+                    for (var i = 0; i < 3; i++)
+                    {
+                        var mine = sessions[i];
+                        connectors.Add(new SwarmConnector(Crypto, keys[i], await PairedVerifierAsync(s, reg), SlowTrackerUrl)
+                        {
+                            ConfigureSocket = TrackerSocketOptions, UseTrackerTurn = true, LookAgainAfter = new[] { TimeSpan.FromMinutes(1) },
+                            OnSession = ses => { ses.Start(); lock (mine) mine.Add(ses); return Task.CompletedTask; },
+                        });
+                    }
+                    await Task.WhenAll(connectors.Select(c => c.StartAsync()));
+                    try { await WaitForAsync(() => sessions.All(l => Count(l) >= 2), 15000, "three devices that have each other"); return null; }
+                    catch { return string.Join("/", sessions.Select(Count)); }
+                }
+                finally { foreach (var c in connectors) await c.DisposeAsync(); }
+            }
+            var bad = (await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => Round()))).OfType<string>().ToList();
+            Expect(bad.Count == 0, $"{bad.Count} of 6 rounds without everybody (sessions of each device: {string.Join(", ", bad)})");
+        }
+
         /// <summary>A session that one side closes on purpose stays closed: neither side hurries to make a new one.</summary>
         [TestMethod(Timeout = 90_000)]
         public async Task Connector_ClosedSession_IsNotHurriedBack()

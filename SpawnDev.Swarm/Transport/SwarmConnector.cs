@@ -194,7 +194,7 @@ namespace SpawnDev.Swarm.Transport
         [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(_handler))]
         internal RtcPeerConnectionRoomHandler Prepare()
         {
-            _handler = new RtcPeerConnectionRoomHandler(_config) { DataChannelLabel = RtcSwarmControlChannel.Label };
+            _handler = new RtcPeerConnectionRoomHandler(_config) { DataChannelLabel = RtcSwarmControlChannel.Label, AsksAgainSoon = false }; // this class looks for missing devices itself: it knows its members
             _handler.OnPeerConnectionCreated = OnPeerConnectionCreated;
             _handler.OnPeerConnection += OnPeerConnection;
             _handler.OnPeerDataChannel += OnDataChannel;
@@ -340,7 +340,7 @@ namespace SpawnDev.Swarm.Transport
         private void OnTrackerConnected()
         {
             byte[][] lost;
-            lock (_lock) { _others = -1; _closed.Clear(); lost = _lost.Values.Select(l => l.Peer).ToArray(); }
+            lock (_lock) { _others = -1; _offeredFor = int.MaxValue; _closed.Clear(); lost = _lost.Values.Select(l => l.Peer).ToArray(); }
             foreach (var peer in lost) FindAgain(peer, trackerIsBack: true);
         }
 
@@ -389,24 +389,36 @@ namespace SpawnDev.Swarm.Transport
         internal TimeSpan[] LookAgainAfter { get; init; } = { TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(30) };
         internal int ConnectionsMade; // tests
         private int _others = -1, _looks; // -1: this tracker has not said yet how many are there
+        private int _offeredFor = int.MaxValue; // how many others the last offers were made for
         private bool _looking;
         private readonly HashSet<string> _closed = new(); // devices whose session was closed on purpose, and that may still be in the room
 
         // The tracker says with each announce how many are in the room. A first connection that failed, or an offer that got lost on its way, left no trace
         // here, and the two met with the next regular announce only: up to 120 s later on the hub (2026-12-29: one of 60 starts of five devices at once).
-        private void OnSwarmStats(RoomKey room, SignalingSwarmStats stats)
+        internal void OnSwarmStats(RoomKey room, SignalingSwarmStats stats)
         {
             var others = stats.Complete + stats.Incomplete - 1;
             TimeSpan after;
+            bool offerNow;
             lock (_lock)
             {
                 if (others < _others) _closed.Clear(); // one of them may have left, and somebody else counts now
                 if (others != _others) { _others = others; _looks = 0; }
-                if (_looking || _looks >= LookAgainAfter.Length || !SomebodyIsMissing()) return;
-                _looking = true;
-                after = LookAgainAfter[_looks++];
+                // Devices that start together: whoever comes first hears of nobody, makes no offers, and is told a moment later that there are others. They may
+                // have counted too few as well, and then nobody offers to that one (2027-01-01: a Mac and a phone, 7 s instead of 2 in nearly every round).
+                offerNow = others > _offeredFor && SomebodyIsMissing();
+                if (offerNow) { _offeredFor = others; _announcedAt = Environment.TickCount64; }
+                if (_looking || _looks >= LookAgainAfter.Length || !SomebodyIsMissing()) after = default;
+                else { _looking = true; after = LookAgainAfter[_looks++]; }
             }
-            _ = LookAgainAsync(after);
+            if (offerNow) _ = OfferAsync();
+            if (after != default) _ = LookAgainAsync(after);
+        }
+
+        private async Task OfferAsync()
+        {
+            try { if (_client is { } client) await client.AnnounceAsync(_room, new AnnounceOptions { NumWant = Offers(), NumWantNow = Offers }, _ended.Token); }
+            catch { } // the connector has ended, or the tracker is away
         }
 
         // Under _lock. A session that was closed on purpose is not looked for: it may come back with a regular announce, which nobody hurries.
@@ -419,6 +431,7 @@ namespace SpawnDev.Swarm.Transport
         {
             lock (_lock)
             {
+                _offeredFor = _others < 0 ? NumWant : _others;
                 if (_others < 0 || _lost.Count > 0) return NumWant;
                 return _others > Connected().Count() ? Math.Min(NumWant, _others) : 0; // as many as there are others: the tracker deals them out, also to those who are connected
             }
@@ -443,9 +456,9 @@ namespace SpawnDev.Swarm.Transport
                         else { _announcedAt = now; _looking = false; break; }
                     }
                 }
-                if (_client is { } client) await client.AnnounceAsync(_room, new AnnounceOptions { NumWant = Offers(), NumWantNow = Offers }, _ended.Token); // its answer brings the next look
+                await OfferAsync(); // its answer brings the next look
             }
-            catch { } // the connector has ended, or the tracker is away
+            catch { } // the connector has ended
         }
 
         private int _disposed;
