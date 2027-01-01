@@ -20,4 +20,5 @@ or before that may be missing: add them when they turn up. The technical plan is
   1. SpawnDev.RTC's tracker client closes its socket in `pagehide`, and connects again when the page comes back from the browser's memory (`pageshow`).
   2. The server tells the room that this peer's socket has ended, only clients that said they understand it (others, such as JS WebTorrent, get nothing new).
   3. Swarm takes it as a hint: two missed heartbeats instead of six, then the session closes. Who still answers stays.
+  Built and tested 2027-01-01, not released (RTC 2382d4f, Swarm 44a953f). Step 1 gains little: on an iPhone 17 and a Galaxy S25 the hub sees a left page within 0.11 s without it too. Open: the time on real phones with a hub that tells it, after the hub update.
   Not measured yet: closing the browser's window or the app itself.
