@@ -29,3 +29,5 @@ Built on [SpawnDev.RTC](https://github.com/LostBeard/SpawnDev.RTC) and SpawnDev.
 ## License
 
 MIT. See [LICENSE.txt](LICENSE.txt).
+
+Desktop programs also get a fork of SIPSorcery through SpawnDev.RTC. Its license has an additional restriction (region, non-commercial use): see the [license of SpawnDev.RTC](https://github.com/LostBeard/SpawnDev.RTC/blob/master/LICENSE.txt). Browsers do not use it, and we are replacing it with our own MIT code.
