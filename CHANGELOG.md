@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.28 (2026-12-31)
+
+Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.30 -> 2.5.31:
+
+- **In Safari and on iPhones, devices now and then did not connect,** when several connections were made at the same moment.
+- **A device on an iPhone that left could stay connected for the others for a while.**
+
 ## 0.3.27 (2026-12-31)
 
 Works with 0.3.0 and later. Nothing changes on the wire. SpawnDev.RTC 2.5.29 -> 2.5.30:
