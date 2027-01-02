@@ -1,5 +1,9 @@
 # Changelog
 
+## Not released yet
+
+- **`SwarmLink` could miss the opening of a channel** when it opened in just that moment, and then gave up after 20 s.
+
 ## 0.3.30 (2027-01-01)
 
 - **A device whose page was closed is noticed sooner,** if the tracker is the next SpawnDev.RTC.Server: it says that the device's connection has ended, the session asks the device itself and closes after

@@ -89,8 +89,10 @@ namespace SpawnDev.Swarm.Transport
                 {
                     // Wrap at once, so messages sent before the session starts are buffered, not lost.
                     if (!bChannels.TryGetValue(ch.Label, out var slot)) return;
-                    void Opened() => slot.TrySetResult(new RtcSwarmControlChannel(pcB, ch));
-                    if (ch.ReadyState == "open") Opened(); else ch.OnOpen += Opened;
+                    var opened = 0;
+                    void Opened() { if (Interlocked.Exchange(ref opened, 1) == 0) slot.TrySetResult(new RtcSwarmControlChannel(pcB, ch)); }
+                    ch.OnOpen += Opened; // first this, so that an opening between the two lines is not missed
+                    if (ch.ReadyState == "open") Opened();
                 };
                 async Task<RtcSwarmControlChannel> OpenOnA(string label)
                 {
